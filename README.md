@@ -11,6 +11,8 @@ Note: As any powerful tool, use at your own risk, may contain non-human code.
 Recommended usage: Local-network or private self-hosted VPN network "Headscale alike" (as we provide no auth/access control).
 It is also recommended to use isolated MicroVM environment as detailed here [Micro-VM Sandbox](wiki/microvm-sandbox.md)
 
+Most modern terminals support the Kitty keyboard protocol for reliable modifier key detection and modified Enter keys like Shift+Enter (insert a new line) should work fine. But common older terminals have limited escape sequence support and Shift+Enter cannot be distinguished from plain Enter (submit). For the best experience, it is recommended to use a modern terminal emulator.
+
 Python3 deps (=> uv or pip): httpx2 rich textual (textual is the default UI), exemple:
 
 ```bash

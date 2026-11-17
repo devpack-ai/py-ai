@@ -93,7 +93,7 @@ MODEL_SINK = None  # callable(name): model switched -> UI header/config
 APPROVAL_HOOK = None  # callable(prompt) -> "y"|"n": UI-owned approval ask
 LOG_SINK = None  # callable(line, style): live log lines -> the Logs tab
 
-#----------------------------------------------------------------------------    
+#----------------------------------------------------------------------------
 
 STDOFFSET = timedelta(seconds = -time.timezone)
 if time.daylight:
@@ -125,12 +125,12 @@ class LocalTimezone(tzinfo):
         tt = (dt.year, dt.month, dt.day,
               dt.hour, dt.minute, dt.second,
               dt.weekday(), 0, -1)
-        
+
         try:
             stamp = time.mktime(tt)
         except (OverflowError, ValueError):
             stamp = (datetime.datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second) - datetime.datetime(1970, 1, 1)).total_seconds()
-        
+
         tt = time.localtime(stamp)
 
         return tt.tm_isdst > 0
@@ -146,10 +146,10 @@ class FileLogFilter(logging.Filter):
 
     def __init__(self, module_name):
         self.module_name = module_name
-        
+
         self.list_of_logs = []
         self.nb_log_entry = LOG_QUEUE_SIZE
-        
+
     def filter(self, record):
 
         levelname=record.levelname ; module=record.module ; funcName=record.funcName ; lineno=record.lineno
@@ -185,7 +185,7 @@ class FileLogFilter(logging.Filter):
                 self.list_of_logs.append( message )
             else:
                 self.nb_log_entry = LOG_QUEUE_SIZE
-            
+
             if self.nb_log_entry < LOG_QUEUE_SIZE:
                 self.nb_log_entry += 1
 
@@ -218,7 +218,7 @@ class FileLogFilter(logging.Filter):
 
         return True
 
-#----------------------------------------------------------------------------    
+#----------------------------------------------------------------------------
 
 class _SinkLogHandler(logging.Handler):
     """Forwards formatted records to LOG_SINK with a per-level color:
@@ -828,7 +828,7 @@ def poll_job(job: dict, timeout: Optional[float]) -> str:
 def launch_detached(command: str) -> dict:
     """Start `command` in its own session with output to a log file, and
     register it as a background job. Returns the job record."""
-    
+
     prune_background_logs()
     slug = re.sub(r"[^a-z0-9]+", "-", command.lower())[:24].strip("-") or "job"
     log_path = Path(LOGS_DIR) / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}.log"
@@ -2581,7 +2581,7 @@ def is_context_overflow(body: str) -> bool:
 
     llama.cpp: "exceeds the available context size" / exceed_context_size_error
     vLLM/OpenAI: "maximum context length is N tokens" / context_length_exceeded
-    Maya / Strata: {"error": {"type": "invalid_request_error", "message": "prompt (63255 tokens) 
+    Maya / Strata: {"error": {"type": "invalid_request_error", "message": "prompt (63255 tokens)
            + max tokens (65536) exceeds the context (128000); requests are never truncated"}}
     """
     b = body.lower()
@@ -8751,7 +8751,7 @@ class Agent:
                 log.warning("turn exceeded %d requests; returning control", self.max_turn_requests)
                 self._forced_final_turn(conversation, f"turn hit the {self.max_turn_requests}-request ceiling",)
                 return True
-            
+
             # request_messages = list(conversation) + nudge_messages
             # system_bits = []
             # if self.system_prompt:  # custom persona (native has no protocol)
@@ -8841,7 +8841,7 @@ class Agent:
                 log.warning("turn exceeded %d requests; returning control", self.max_turn_requests)
                 self._forced_final_turn(conversation, f"turn hit the {self.max_turn_requests}-request ceiling",)
                 return True
-            
+
             messages = [
                 {"role": "system", "content": self.text_system_prompt}
             ] + list(conversation) + nudge_messages
@@ -8914,6 +8914,7 @@ def build_textual_app(agent: "Agent", initial_commands=None):
         from textual.app import App
         from textual.binding import Binding
         from textual.containers import Horizontal, VerticalScroll
+        from textual.message import Message
         from textual.widgets import (
             Button,
             Collapsible,
@@ -8924,6 +8925,7 @@ def build_textual_app(agent: "Agent", initial_commands=None):
             RichLog,
             Sparkline,
             Static,
+            Switch,
             TabbedContent,
             TabPane,
             TextArea,
@@ -8964,28 +8966,172 @@ def build_textual_app(agent: "Agent", initial_commands=None):
             for obj in objects or (Text(""),):
                 self._post(obj)
 
-    class PromptInput(Input):
-        """Input with history, slash-command + @path Tab completion, and
-        file attachment (@tokens, or dragging/pasting a path)."""
+#     class PromptInput(Input):
+#         """Input with history, slash-command + @path Tab completion, and
+#         file attachment (@tokens, or dragging/pasting a path)."""
+#
+#         def __init__(self, **kwargs):
+#             super().__init__(**kwargs)
+#             self.history: list[str] = []
+#             self.hist_idx: Optional[int] = None
+#
+#         def attach_path(self, path) -> None:
+#             """Append an @path token (quoted when it contains spaces)."""
+#             text = str(path)
+#             token = f'@"{text}"' if " " in text else f"@{text}"
+#             prefix = self.value + " " if self.value.strip() else ""
+#             self.value = prefix + token + " "
+#             self.cursor_position = len(self.value)
+#
+#         def on_paste(self, event) -> None:
+#             """Insert the *entire* pasted text. Textual's own
+#             Input._on_paste only takes the first line of a multi-line
+#             clipboard, silently dropping everything after the first line
+#             break -- so a multi-line paste used to stop at the first
+#             newline. We insert the whole thing instead, keeping each line
+#             break visible as a \u23ce marker (the prompt is single-line, so
+#             a real newline can't be stored). prevent_default() stops
+#             Textual's truncating handler from also running (its MRO
+#             dispatch would otherwise fall through to it). Dragging a file
+#             into most terminals pastes its path: a pasted single existing
+#             path still becomes an attachment token. Under --serve the
+#             browser delivers no file, so that simply never fires there and
+#             normal pasting is unaffected."""
+#             pasted = (event.text or "").strip().strip("'\"")
+#             pasted = pasted.replace("\\ ", " ")  # shell-escaped spaces
+#             if pasted and "\n" not in pasted:
+#                 try:
+#                     if Path(pasted).expanduser().is_file():
+#                         self.attach_path(pasted)
+#                         event.prevent_default()
+#                         event.stop()
+#                         return
+#                 except OSError:
+#                     pass  # unusable path: fall through to a normal paste
+#             # The whole paste, not just its first line: each line break
+#             # becomes a visible \u23ce marker so the original line
+#             # structure survives the single-line prompt. prevent_default()
+#             # stops Input._on_paste (which would truncate to the first
+#             # line) from also running; stop() keeps the event from
+#             # bubbling.
+#             text = "\u23ce".join((event.text or "").splitlines())
+#             if text:
+#                 selection = self.selection
+#                 if selection.is_empty:
+#                     self.insert_text_at_cursor(text)
+#                 else:
+#                     self.replace(text, *selection)
+#             event.prevent_default()
+#             event.stop()
+#
+#         def on_key(self, event) -> None:
+#             if event.key == "up":
+#                 if self.history:
+#                     if self.hist_idx is None:
+#                         self.hist_idx = len(self.history)
+#                     self.hist_idx = max(0, self.hist_idx - 1)
+#                     self.value = self.history[self.hist_idx]
+#                     self.cursor_position = len(self.value)
+#                 event.prevent_default()
+#                 event.stop()
+#             elif event.key == "down":
+#                 if self.history and self.hist_idx is not None:
+#                     self.hist_idx += 1
+#                     if self.hist_idx >= len(self.history):
+#                         self.hist_idx = None
+#                         self.value = ""
+#                     else:
+#                         self.value = self.history[self.hist_idx]
+#                         self.cursor_position = len(self.value)
+#                 event.prevent_default()
+#                 event.stop()
+#             elif event.key == "tab" and "@" in self.value.rsplit(" ", 1)[-1]:
+#                 token = self.value.rsplit(" ", 1)[-1]
+#                 fragment = token[token.index("@") + 1:].strip('"')
+#                 if fragment.endswith("/"):  # list inside the directory
+#                     directory, stem = Path(fragment).expanduser(), ""
+#                 elif fragment:
+#                     candidate = Path(fragment).expanduser()
+#                     directory, stem = candidate.parent, candidate.name
+#                 else:
+#                     directory, stem = Path("."), ""
+#                 try:
+#                     matches = sorted(
+#                         entry for entry in directory.iterdir()
+#                         if entry.name.startswith(stem)
+#                         and not entry.name.startswith(".")
+#                     )
+#                 except OSError:
+#                     matches = []
+#                 if matches:
+#                     completed = str(matches[0])
+#                     if matches[0].is_dir():
+#                         completed += "/"
+#                     head = self.value[: len(self.value) - len(token)]
+#                     quoted = f'"{completed}"' if " " in completed else completed
+#                     self.value = head + "@" + quoted
+#                     self.cursor_position = len(self.value)
+#                 event.prevent_default()
+#                 event.stop()
+#             elif event.key == "tab" and self.value.startswith("/"):
+#                 buffer = self.value
+#                 if buffer.startswith("/raw "):
+#                     matches = [
+#                         "/raw " + w
+#                         for w in ("chunks",)
+#                         if ("/raw " + w).startswith(buffer)
+#                     ]
+#                 else:
+#                     matches = [c for c in SLASH_COMMANDS if c.startswith(buffer)]
+#                 if matches:
+#                     self.value = matches[0]
+#                     self.cursor_position = len(self.value)
+#                 event.prevent_default()
+#                 event.stop()
+#
+    class MultiPromptInput(TextArea):
+        """Multi-line prompt: real newlines (Shift+Enter), Enter submits.
+
+        The single-line PromptInput stores a newline as a visible marker
+        because Input cannot hold one; this widget keeps actual line
+        breaks so long messages and pasted blocks stay intact. It posts
+        its own Submitted message (a separate handler in AgentApp) and
+        shares the app-level history list with PromptInput."""
+
+        class Submitted(Message):
+            """Posted when the user submits (Enter). Carries the text."""
+
+            def __init__(self, text: str):
+                self.text = text
+                super().__init__()
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self.history: list[str] = []
-            self.hist_idx: Optional[int] = None
+            # prompt-history, kept separate from TextArea's internal
+            # self.history (the undo/redo checkpoint stack) which must not
+            # be clobbered
+            self.prompt_history: list[str] = []
+            self.prompt_hist_idx: Optional[int] = None
 
         def attach_path(self, path) -> None:
-            """Append an @path token (quoted when it contains spaces)."""
+            """Append an @path token (quoted when it contains spaces) on a
+            new line, so a file attached in multi-line mode is its own
+            line and the draft stays readable."""
             text = str(path)
             token = f'@"{text}"' if " " in text else f"@{text}"
-            prefix = self.value + " " if self.value.strip() else ""
-            self.value = prefix + token + " "
-            self.cursor_position = len(self.value)
+            current = self.text
+            if current.strip():
+                self.text = current.rstrip("\n") + "\n" + token + "\n"
+            else:
+                self.text = token + "\n"
 
         def on_paste(self, event) -> None:
-            """Dragging a file into most terminals pastes its path: turn a
-            pasted single existing path into an attachment token. Under
-            --serve the browser delivers no file, so this simply never
-            fires there and normal pasting is unaffected."""
+            """Insert the *entire* pasted text. Dragging a file into most
+            terminals pastes its path: a pasted single existing path still
+            becomes an attachment token. Under --serve the browser
+            delivers no file, so that simply never fires there and normal
+            pasting is unaffected. Unlike the single-line prompt, a
+            multi-line paste keeps its real line breaks."""
             pasted = (event.text or "").strip().strip("'\"")
             pasted = pasted.replace("\\ ", " ")  # shell-escaped spaces
             if pasted and "\n" not in pasted:
@@ -8994,32 +9140,77 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                         self.attach_path(pasted)
                         event.prevent_default()
                         event.stop()
+                        return
                 except OSError:
                     pass  # unusable path: fall through to a normal paste
+            # The whole paste, with its original line breaks. prevent_default
+            # stops the default paste handler from also running.
+            text = event.text or ""
+            if text:
+                self.insert(text, self.selection.end)
+            event.prevent_default()
+            event.stop()
 
         def on_key(self, event) -> None:
-            if event.key == "up":
-                if self.history:
-                    if self.hist_idx is None:
-                        self.hist_idx = len(self.history)
-                    self.hist_idx = max(0, self.hist_idx - 1)
-                    self.value = self.history[self.hist_idx]
-                    self.cursor_position = len(self.value)
+            """Enter submits the draft; Shift+Enter inserts a newline;
+            Up/Down walk the shared history (the TextArea's own up/down
+            move the cursor, so history navigation is opt-in here)."""
+            if event.key == "enter":
+                self._submit()
                 event.prevent_default()
                 event.stop()
+            elif event.key == "shift+enter":
+                self.insert("\n")
+                event.prevent_default()
+                event.stop()
+            elif event.key == "up":
+                # History only takes over where the default cursor-up would
+                # be a no-op (cursor already on the first line); once in
+                # history mode, keep navigating until Down exits it.
+                if self.prompt_history and (
+                    self.prompt_hist_idx is not None
+                    or self.cursor_at_first_line
+                ):
+                    if self.prompt_hist_idx is None:
+                        self.prompt_hist_idx = len(self.prompt_history)
+                    self.prompt_hist_idx = max(
+                        0, self.prompt_hist_idx - 1
+                    )
+                    self.load_text(self.prompt_history[self.prompt_hist_idx])
+                    self.move_cursor(self.selection.end)
+                    event.prevent_default()
+                    event.stop()
             elif event.key == "down":
-                if self.history and self.hist_idx is not None:
-                    self.hist_idx += 1
-                    if self.hist_idx >= len(self.history):
-                        self.hist_idx = None
-                        self.value = ""
+                if self.prompt_history and self.prompt_hist_idx is not None:
+                    self.prompt_hist_idx += 1
+                    if self.prompt_hist_idx >= len(self.prompt_history):
+                        self.prompt_hist_idx = None
+                        self.load_text("")
                     else:
-                        self.value = self.history[self.hist_idx]
-                        self.cursor_position = len(self.value)
-                event.prevent_default()
-                event.stop()
-            elif event.key == "tab" and "@" in self.value.rsplit(" ", 1)[-1]:
-                token = self.value.rsplit(" ", 1)[-1]
+                        self.load_text(
+                            self.prompt_history[self.prompt_hist_idx]
+                        )
+                    self.move_cursor(self.selection.end)
+                    event.prevent_default()
+                    event.stop()
+            elif event.key == "tab":
+                if self._complete_tab():
+                    event.prevent_default()
+                    event.stop()
+
+        def _complete_tab(self) -> bool:
+            """@path and /slash Tab completion on the cursor's line (ported
+            from the single-line prompt, which is disabled). Returns True
+            when the key was consumed. Works on the whole line the cursor
+            is on (TextArea tracks the cursor as a (row, col) Location, so
+            a line is addressed by its row index)."""
+            row = self.cursor_location[0]
+            lines = self.text.split("\n")
+            line = lines[row]
+            last = line.rsplit(" ", 1)[-1]
+            newline = None
+            if "@" in last:
+                token = last
                 fragment = token[token.index("@") + 1:].strip('"')
                 if fragment.endswith("/"):  # list inside the directory
                     directory, stem = Path(fragment).expanduser(), ""
@@ -9040,14 +9231,11 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                     completed = str(matches[0])
                     if matches[0].is_dir():
                         completed += "/"
-                    head = self.value[: len(self.value) - len(token)]
+                    head = line[: len(line) - len(token)]
                     quoted = f'"{completed}"' if " " in completed else completed
-                    self.value = head + "@" + quoted
-                    self.cursor_position = len(self.value)
-                event.prevent_default()
-                event.stop()
-            elif event.key == "tab" and self.value.startswith("/"):
-                buffer = self.value
+                    newline = head + "@" + quoted
+            elif line.startswith("/"):
+                buffer = line
                 if buffer.startswith("/raw "):
                     matches = [
                         "/raw " + w
@@ -9057,10 +9245,17 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                 else:
                     matches = [c for c in SLASH_COMMANDS if c.startswith(buffer)]
                 if matches:
-                    self.value = matches[0]
-                    self.cursor_position = len(self.value)
-                event.prevent_default()
-                event.stop()
+                    newline = matches[0]
+            if newline is not None:
+                # Replace just the cursor's line (Location-based, so no
+                # char-offset juggling) and keep the cursor at its new end.
+                self.replace(newline, (row, 0), (row, len(line)))
+                self.move_cursor((row, len(newline)))
+                return True
+            return False
+
+        def _submit(self) -> None:
+            self.post_message(self.Submitted(self.text))
 
     class AgentApp(App):
         CSS = """
@@ -9098,6 +9293,23 @@ def build_textual_app(agent: "Agent", initial_commands=None):
         #sessionbar { height: 3; }
         #sessionstatus { width: 1fr; height: 3; content-align: left middle;
                          padding: 0 2; color: $text-muted; }
+        #prompt-row { height: auto; }
+        /* Blue ($primary) border only while the prompt has focus; a muted
+           $border-blurred border otherwise. Same thickness in both states,
+           so the box does not jump 2 cells when focus changes. */
+        #prompt-multi { width: 1fr;
+                        height: auto; min-height: 3; max-height: 14;
+                        border: round $border-blurred; padding: 0 1; }
+        #prompt-multi:focus { border: round $primary; }
+        /* single-line prompt (#prompt) and its toggle are disabled
+           (multi-line only); kept commented so they can be restored:
+        #prompt { width: 1fr;
+                  height: auto; min-height: 3; max-height: 14;
+                  border: round $primary; padding: 0 1; }
+        #prompt-mode-label { width: 10; content-align: left middle;
+                             margin-left: 1; color: $text-muted; }
+        #prompt-mode { width: 5; content-align: right middle; }
+        */
         """
         ALLOW_SELECT = True  # newer Textual: in-app text selection
         BINDINGS = [
@@ -9198,12 +9410,28 @@ def build_textual_app(agent: "Agent", initial_commands=None):
             with Horizontal(id="status"):
                 yield Sparkline([], id="spark")
                 yield Static(id="statline")
-            yield PromptInput(
-                placeholder="message \u00b7 @file attach \u00b7 /commands (tab) \u00b7 esc stop"
-                " \u00b7 ^y copy \u00b7 ^e export \u00b7 shift+drag select"
-                " \u00b7 ^q quit",
-                id="prompt",
-            )
+            with Horizontal(id="prompt-row"):
+                # single-line input + its toggle are disabled (multi-line
+                # only); kept commented so they can be restored:
+                # yield PromptInput(
+                #     placeholder="message \u00b7 @file attach \u00b7 /commands (tab)"
+                #     " \u00b7 esc stop \u00b7 ^y copy \u00b7 ^e export"
+                #     " \u00b7 shift+drag select \u00b7 ^q quit",
+                #     id="prompt",
+                # )
+                multi_box = MultiPromptInput(
+                        placeholder="message \u00b7 @file attach \u00b7 /commands (tab)"
+                        " \u00b7 esc stop \u00b7 shift+enter newline \u00b7 shift+drag select \u00b7 ^q quit",
+                        id="prompt-multi")
+                # multi_box.display = False  # single-line is the default
+                yield multi_box
+                # mode_label = Static("multi-line", id="prompt-mode-label")
+                # mode_label.tooltip = (
+                #     "multi-line prompt: real newlines, "
+                #     "Shift+Enter newline, Enter send"
+                # )
+                # yield mode_label
+                # yield Switch(id="prompt-mode")
 
         def on_mount(self) -> None:
             global console, ESC_EVENT, LIVE_SINK, REASONING_SINK, STATS_SINK, RAW_SINK, TOOLS_SINK, SESSION_SINK, RESET_SINK, SKILL_SINK, MEMORY_SINK, APPROVAL_HOOK, LOG_SINK, PLAN_SINK, MODEL_SINK
@@ -9251,7 +9479,17 @@ def build_textual_app(agent: "Agent", initial_commands=None):
             APPROVAL_HOOK = self.ask_approval
             LOG_SINK = self.sink_log
             self._awaiting_approval = False
-            self.query_one(PromptInput).focus()
+            # single-line prompt is disabled (multi-line only); the shared
+            # history wiring below is commented out to match. The multi widget
+            # calls it prompt_history because TextArea reserves self.history
+            # for its undo/redo checkpoints.
+            # self._prompt_history: list[str] = []
+            # single = self.query_one(PromptInput)
+            multi = self.query_one(MultiPromptInput)
+            # single.history = self._prompt_history
+            # multi.prompt_history = self._prompt_history
+            # self._set_prompt_mode(False)
+            multi.focus()
             threading.Thread(target=self._agent_thread, daemon=True).start()
 
         def on_unmount(self) -> None:
@@ -9937,7 +10175,7 @@ def build_textual_app(agent: "Agent", initial_commands=None):
             def _arm() -> None:
                 self._awaiting_approval = True
                 self._write_chat(Text(prompt, style="bold yellow"))
-                self.query_one(PromptInput).focus()
+                self._active_prompt().focus()
 
             self.call_from_thread(_arm)
             try:
@@ -9947,32 +10185,97 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                     lambda: setattr(self, "_awaiting_approval", False)
                 )
 
-        def on_input_submitted(self, event) -> None:
-            text = event.value.strip()
-            prompt = self.query_one(PromptInput)
-            prompt.value = ""
+        def _active_prompt(self):
+            """The prompt widget. Multi-line only now (the single-line
+            prompt and its toggle are disabled)."""
+            # The old single-line/multi-line switch was:
+            # return (
+            #     self.query_one(MultiPromptInput)
+            #     if self.query_one("#prompt-multi", MultiPromptInput).display
+            #     else self.query_one(PromptInput)
+            # )
+            return self.query_one(MultiPromptInput)
+
+        def _submit_prompt(self, prompt, text: str) -> None:
+            """Shared submit path for both prompt widgets: approval routing,
+            history, the "You ->" chat line, and handing the text to the
+            agent thread."""
             if getattr(self, "_awaiting_approval", False):
                 self._write_chat(Text(f"\u21b3 {text or 'y'}", style="yellow"))
                 approvals.put(text)
                 return
             if not text:
                 return
-            prompt.history.append(text)
-            prompt.hist_idx = None
+            # Multi-line only now: history lives in prompt_history (TextArea
+            # reserves self.history for its undo/redo checkpoints).
+            prompt.prompt_history.append(text)
+            prompt.prompt_hist_idx = None
+            # The single-line branch (PromptInput) is disabled:
+            # if isinstance(prompt, MultiPromptInput):
+            #     prompt.prompt_history.append(text)
+            #     prompt.prompt_hist_idx = None
+            # else:
+            #     prompt.history.append(text)
+            #     prompt.hist_idx = None
             self._write_chat(
                 Rule(style="grey23"),
                 Text(f"You \u276f {text}", style="bold blue"),
             )
             inputs.put(text)
 
+        # single-line submit handler is disabled (multi-line only):
+        # def on_input_submitted(self, event) -> None:
+        #     prompt = self.query_one(PromptInput)
+        #     text = event.value.strip()
+        #     prompt.value = ""
+        #     self._submit_prompt(prompt, text)
+
+        def on_multi_prompt_input_submitted(self, event) -> None:
+            prompt = self.query_one(MultiPromptInput)
+            text = event.text.strip()
+            prompt.text = ""
+            self._submit_prompt(prompt, text)
+
         def on_directory_tree_file_selected(self, event) -> None:
             """Selecting a file attaches it as an @token, so its contents
             ride along with the next message (images as multimodal parts)
             instead of relying on the model to call read_file itself."""
-            prompt = self.query_one(PromptInput)
+            prompt = self._active_prompt()
             prompt.attach_path(event.path)
             self.query_one(TabbedContent).active = "tab-chat"
             prompt.focus()
+
+        # --- single-line / multi-line toggle (disabled; multi-line only) ---
+        # def _set_prompt_mode(self, multi: bool) -> None:
+        #     """Swap between the single-line Input and the multi-line TextArea,
+        #     carrying any draft over and refocusing the now-visible prompt."""
+        #     single = self.query_one(PromptInput)
+        #     multi_box = self.query_one(MultiPromptInput)
+        #     switch = self.query_one("#prompt-mode", Switch)
+        #     draft = multi_box.text if multi_box.display else single.value
+        #     if multi:
+        #         single.display = False
+        #         multi_box.display = True
+        #         if not multi_box.text:
+        #             multi_box.text = draft
+        #     else:
+        #         multi_box.display = False
+        #         single.display = True
+        #         if not single.value:
+        #             single.value = draft.replace("\n", " ")
+        #     switch.value = multi
+        #     self._active_prompt().focus()
+        #
+        # def on_switch_changed(self, event) -> None:
+        #     if event.switch.id == "prompt-mode":
+        #         self._set_prompt_mode(bool(event.value))
+        #
+        # def on_click(self, event) -> None:
+        #     # Clicking the "multi-line" label toggles the prompt mode too,
+        #     # so the switch is easy to hit.
+        #     if event.widget.id == "prompt-mode-label":
+        #         switch = self.query_one("#prompt-mode", Switch)
+        #         self._set_prompt_mode(not switch.value)
 
         def _notify(self, message: str) -> None:
             if hasattr(self, "notify"):
@@ -10034,10 +10337,10 @@ def _serve(args, argv: list) -> None:
         sys.exit("--serve needs textual-serve: pip install textual-serve")
 
     inner = [a for a in argv if a not in ("--serve",)]
-    
+
     if "--ui" not in " ".join(inner):
         inner += ["--ui", "textual"]
-    
+
     child = f"{sys.executable} {shlex.quote(sys.argv[0])} " + " ".join(shlex.quote(a) for a in inner)
 
     env_prefix = "PY_AI_SERVED=1 "
@@ -10108,7 +10411,7 @@ def main() -> None:
         "--max-nudges", type=int, default=2,
         help="Max continue-nudges per turn for empty/reasoning-only replies",
     )
-    
+
     # hard backstop: max model requests in one turn
     # Session-level budgets. MAX_TURN_REQUESTS bounds one turn; an unattended
     # run needs a ceiling on the WHOLE session, or a loop that keeps making
@@ -10568,7 +10871,7 @@ def main() -> None:
                     return None
                 if line.strip():
                     return line  # blank lines just re-prompt
-                
+
         while True:
             try:
                 max_t = int(get_user_message())
@@ -10593,7 +10896,7 @@ def main() -> None:
             task = pending_tasks.pop(0)
             console.print(Text(f"You \u276f {task}", style="bold blue"))
             return task
-        
+
     # TUI
     elif args.ui == "rich":
         setup_line_editing()
@@ -10649,7 +10952,7 @@ def main() -> None:
             sys.exit(f"--extra-body: not valid JSON ({err})")
         if not isinstance(parsed, dict):
             sys.exit("--extra-body: must be a JSON object")
-        
+
         extra_body = parsed
 
     if args.thinking is not None:
@@ -10677,7 +10980,7 @@ def main() -> None:
     if args.no_path_confinement or args.no_command_denylist:
         log.warning("injection defenses reduced: confine_paths=%s denylist=%s",
                     not args.no_path_confinement, not args.no_command_denylist)
-        
+
     # --unattended supplies budget defaults; explicit flags always win
     if args.max_session_requests is None:
         args.max_session_requests = (UNATTENDED_REQUESTS if args.unattended
@@ -10768,7 +11071,7 @@ def main() -> None:
     )
 
     agent.allow_bash_escape = allow_bash
-    
+
     if not args.tools:
         log.warning("tools DISABLED for this session (--no-tools)")
     if not args.internet:

@@ -257,6 +257,8 @@ def test_prompt_attaches_files_via_token_paste_and_completion():
     async def body():
         from pathlib import Path
 
+        from textual.widgets import TextArea
+
         Path("notes.py").write_text("x = 1\n")
         Path("with space.md").write_text("# spaced\n")
         Path("sub").mkdir(exist_ok=True)
@@ -265,41 +267,51 @@ def test_prompt_attaches_files_via_token_paste_and_completion():
         app = A.build_textual_app(make_stub_agent())
         async with app.run_test(size=(120, 30)) as harness_pilot:
             await harness_pilot.pause(0.4)
-            prompt = app.query_one(Input)
+            prompt = app.query_one("#prompt-multi", TextArea)
 
-            prompt.value = ""
+            prompt.text = ""
             prompt.attach_path("notes.py")
-            assert prompt.value == "@notes.py "
+            assert prompt.text.strip() == "@notes.py"
             prompt.attach_path("with space.md")
-            assert '@"with space.md"' in prompt.value      # quoted
-            prompt.value = "explain"
+            assert '@"with space.md"' in prompt.text       # quoted
+            prompt.text = "explain"
             prompt.attach_path("notes.py")
-            assert prompt.value == "explain @notes.py "    # appends, not clobbers
+            assert prompt.text == "explain\n@notes.py\n"   # appends, not clobbers
 
-            prompt.value = ""                              # drag/paste a path
+            prompt.text = ""                               # drag/paste a path
             prompt.post_message(Paste("'notes.py'"))
             await harness_pilot.pause(0.3)
-            assert prompt.value.strip() == "@notes.py"
+            assert prompt.text.strip() == "@notes.py"
 
-            prompt.value = ""                              # ordinary paste
+            prompt.text = ""                               # ordinary paste
             prompt.post_message(Paste("just some text"))
             await harness_pilot.pause(0.3)
-            assert "@" not in prompt.value
+            assert "@" not in prompt.text
 
-            prompt.value = "@note"                         # completion
+            prompt.text = ""                               # multi-line paste
+            prompt.post_message(Paste("line one\nline two\nline three"))
+            await harness_pilot.pause(0.3)
+            # The whole paste is kept with its real line breaks intact (the
+            # prompt is multi-line, so no visible marker is needed).
+            assert prompt.text == "line one\nline two\nline three", (
+                "multi-line paste must be kept in full with its line "
+                "breaks, not cut at the first line break"
+            )
+
+            prompt.text = "@note"                          # completion
             await harness_pilot.press("tab")
             await harness_pilot.pause(0.2)
-            assert prompt.value == "@notes.py"
+            assert prompt.text == "@notes.py"
 
-            prompt.value = "look at @sub/"
+            prompt.text = "look at @sub/"
             await harness_pilot.press("tab")
             await harness_pilot.pause(0.2)
-            assert prompt.value.endswith("@sub/data.txt"), prompt.value
+            assert prompt.text.endswith("@sub/data.txt"), prompt.text
 
-            prompt.value = "/read-l"                       # slash still works
+            prompt.text = "/read-l"                        # slash still works
             await harness_pilot.press("tab")
             await harness_pilot.pause(0.2)
-            assert prompt.value.startswith("/read-limit")
+            assert prompt.text.startswith("/read-limit")
 
     pilot(body)
 
@@ -343,6 +355,70 @@ def test_skills_and_memory_tabs_route_through_the_queue():
             A.MEMORY_SINK(list(memories.active))
             await harness_pilot.pause(0.3)
             assert "mem: 1 loaded" in str(app.sub_title)
+
+    pilot(body)
+
+
+def test_prompt_is_multiline_only():
+    """The prompt is the multi-line TextArea only (the single-line Input
+    and its toggle are disabled): it is mounted and focused, keeps real
+    newlines via Shift+Enter, submits on Enter, and walks its own history
+    with Up/Down."""
+    async def body():
+        from textual.widgets import Switch, TextArea
+
+        stub = make_stub_agent()
+        app = A.build_textual_app(stub)
+        async with app.run_test(size=(120, 30)) as harness_pilot:
+            await harness_pilot.pause(0.4)
+
+            multi = app.query_one("#prompt-multi", TextArea)
+
+            # multi-line is the only prompt: mounted, visible, focused
+            assert multi.display is True
+            assert app.focused is multi, "multi-line prompt not focused"
+            # no single-line Input and no mode Switch are in the tree
+            # (query() is a DOMQuery; iterate it, don't compare a generator)
+            assert list(app.query(Input)) == [], "single-line prompt present"
+            assert list(app.query(Switch)) == [], "prompt-mode switch present"
+
+            # multi-line editing: Shift+Enter inserts a real newline,
+            # Enter submits (and clears the box)
+            multi.text = ""
+            multi.focus()
+            await harness_pilot.pause(0.1)
+            await harness_pilot.press("a", "b")
+            await harness_pilot.press("shift+enter")
+            await harness_pilot.press("c", "d")
+            await harness_pilot.pause(0.1)
+            assert multi.text == "ab\ncd", f"expected 'ab\\ncd': {multi.text!r}"
+            await harness_pilot.press("enter")
+            await harness_pilot.pause(0.3)
+            assert multi.text == "", "box not cleared after submit"
+            # the submitted text (with its real newline) reached the queue
+            sent = stub.get_user_message()
+            assert sent == "ab\ncd", f"submitted text wrong: {sent!r}"
+
+            # history: the submitted line is reachable via Up, and Down
+            # exits history (clearing the box)
+            await harness_pilot.pause(0.1)
+            await harness_pilot.press("up")
+            await harness_pilot.pause(0.1)
+            assert multi.text == "ab\ncd", (
+                f"history not restored: {multi.text!r}")
+            await harness_pilot.press("down")
+            await harness_pilot.pause(0.1)
+            assert multi.text == "", (
+                f"Down should exit history: {multi.text!r}")
+
+            # a multi-line paste keeps its real line breaks
+            multi.text = ""
+            multi.focus()
+            await harness_pilot.pause(0.1)
+            multi.post_message(Paste("line one\nline two"))
+            await harness_pilot.pause(0.3)
+            assert "line one\nline two" in multi.text, (
+                f"multi-line paste lost its newline: {multi.text!r}")
 
     pilot(body)
 
