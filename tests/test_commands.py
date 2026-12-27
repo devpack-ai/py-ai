@@ -178,6 +178,346 @@ def test_legacy_session_loads_with_a_notice():
         server.stop()
 
 
+def test_unusable_session_never_touches_the_live_conversation():
+    """/load must validate BEFORE mutating agent state.
+
+    A session file is untrusted: hand-edited, trimmed to save space, or half
+    written by a crash. Loading one that turns out to be unusable used to
+    replace the live conversation first and raise afterwards -- and since
+    main() catches only KeyboardInterrupt/RuntimeError, the only copy of the
+    work in progress died with the traceback."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        store = A.JsonSessionStore(".agent_sessions")
+        agent = make_agent(server, store=store)
+        agent.conversation[:] = [
+            {"role": "user", "content": "precious unsaved work"},
+            {"role": "assistant", "content": "and its reply"},
+        ]
+        agent.session = {"id": "live", "created": "now"}
+        before = [dict(m) for m in agent.conversation]
+
+        # messages must be a list; a str used to be spliced into characters
+        Path(".agent_sessions/bad-1.json").write_text(
+            json.dumps({"id": "bad-1", "messages": "oops"}))
+        with recorded_console(width=140) as output:
+            assert agent._handle_command("/load bad-1") is True
+            text = output()
+        assert "unusable" in text and "left untouched" in text
+        assert agent.conversation == before, "live transcript was clobbered"
+        assert agent.session == {"id": "live", "created": "now"}
+
+        # a top-level JSON array is not a session either
+        Path(".agent_sessions/bad-2.json").write_text(json.dumps([{"a": 1}]))
+        with recorded_console(width=140) as output:
+            agent._handle_command("/load bad-2")
+            assert "unusable" in output()
+        assert agent.conversation == before
+    finally:
+        server.stop()
+
+
+def test_repairable_session_defects_load_instead_of_raising():
+    """Defects that can be fixed must not abort the load, and must not leak
+    into state in a shape later code cannot handle."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        store = A.JsonSessionStore(".agent_sessions")
+
+        # no id at all: fall back to the filename, as /sessions already does
+        Path(".agent_sessions/no-id.json").write_text(json.dumps({
+            "title": "t",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            assert agent._handle_command("/load no-id") is True
+            assert "restored no-id" in output()
+        assert agent.session["id"] == "no-id"
+
+        # non-dict entries are dropped, not spliced in
+        Path(".agent_sessions/messy.json").write_text(json.dumps({
+            "id": "messy",
+            "messages": [{"role": "user", "content": "keep"}, "junk", None,
+                         {"role": "assistant", "content": "keep too"}],
+        }))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            agent._handle_command("/load messy")
+            assert "malformed message" in output()
+        assert [m["content"] for m in agent.conversation] == \
+            ["keep", "keep too"]
+
+        # pre-record reasoning strings and non-dict exchanges stay usable by
+        # /think and /raw, which index ["text"] unguarded
+        Path(".agent_sessions/legacy-2.json").write_text(json.dumps({
+            "id": "legacy-2",
+            "messages": [{"role": "user", "content": "a"}],
+            "reasonings": ["bare string reasoning"],
+            "exchanges": [{"request": {"m": 1}, "error": None,
+                           "result": None}, "junk"],
+            "plan": "not a list",
+            "skill": {"nested": "unhashable"},
+        }))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            assert agent._handle_command("/load legacy-2") is True
+        assert agent.turn_reasonings == ["bare string reasoning"]
+        assert len(agent.turn_exchanges) == 1
+        assert agent.plan.steps == []
+    finally:
+        server.stop()
+
+
+def test_corrupt_session_is_reported_as_corrupt_not_missing():
+    """A file that is there but unreadable must not look like a deleted one.
+
+    load() returns None for both cases; describe() is what tells them apart,
+    and /sessions must surface what list() had to skip."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        store = A.JsonSessionStore(".agent_sessions")
+        agent = make_agent(server, store=store)
+
+        Path(".agent_sessions/rotten.json").write_text('{"id": "rotten", ')
+        assert store.load("rotten") is None
+        assert store.describe("rotten").startswith("corrupt")
+        assert store.describe("never-saved") == "missing"
+        # {} parses and is falsy, so it reached load()'s None path too --
+        # naming it "corrupt" (or "readable") would be a lie
+        Path(".agent_sessions/hollow.json").write_text("{}")
+        # load() hands back {} -- falsy, so _load_session's "nothing usable"
+        # branch catches it, but it is not None
+        assert not store.load("hollow")
+        assert store.describe("hollow") == "empty (no fields at all)"
+        with recorded_console(width=140) as output:
+            agent._handle_command("/load hollow")
+            assert "empty" in output()
+
+        with recorded_console(width=160) as output:
+            assert agent._handle_command("/load rotten") is True
+            text = output()
+        assert "corrupt" in text and "not missing" in text
+        assert "not found" not in text
+
+        # /sessions lists the good ones AND names the skipped file
+        Path(".agent_sessions/good.json").write_text(json.dumps({
+            "id": "good", "updated": "2026-01-01 00:00:00", "title": "g",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        with recorded_console(width=160) as output:
+            assert agent._handle_command("/sessions") is True
+            text = output()
+        assert "good" in text, "a corrupt neighbour must not hide good sessions"
+        assert "rotten" in text and "unreadable" in text.lower()
+    finally:
+        server.stop()
+
+
+def test_one_stray_json_file_does_not_break_the_listing():
+    """list() parses whatever is in the directory, so anything that is valid
+    JSON but not an object used to raise and take /sessions down entirely."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        Path(".agent_sessions/good.json").write_text(json.dumps({
+            "id": "good", "updated": "1", "title": "g",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        store = A.JsonSessionStore(".agent_sessions")
+        for name, body in (("array.json", '[{"backup": true}]'),
+                           ("string.json", '"just a string"'),
+                           ("number.json", "42")):
+            Path(".agent_sessions", name).write_text(body)
+        assert [s["id"] for s in store.list()] == ["good"]
+        skipped = dict(store.unreadable())
+        assert set(skipped) == {"array", "string", "number"}
+
+        # messages that is not a list must not blow up the row count either
+        Path(".agent_sessions/weird.json").write_text(
+            json.dumps({"id": "weird", "updated": "2", "messages": 5}))
+        rows = {s["id"]: s["messages"] for s in store.list()}
+        assert rows["weird"] == 0 and rows["good"] == 1
+    finally:
+        server.stop()
+
+
+def test_saved_exchange_dedupes_tool_schemas_but_keeps_the_count():
+    """The tool schema array is constant (~7 KB) and was repeated on every
+    request: 46.5% of a long session's file. Saved exchanges keep the names,
+    so len(request["tools"]) still reports the tools offered."""
+    server = FakeServer()
+    try:
+        store = A.JsonSessionStore(".agent_sessions")
+        agent = seeded_agent(server, store=store)
+        with recorded_console():
+            agent._save_session()
+        payload = json.loads(
+            Path(".agent_sessions",
+                 f"{agent.session['id']}.json").read_text())
+        request = payload["exchanges"][0]["request"]
+        assert request["tools"] and all(isinstance(t, str)
+                                        for t in request["tools"])
+        assert "read_file" in request["tools"]
+        # the live request (what /raw shows before any save) is untouched
+        assert isinstance(agent.client.last_request["tools"][0], dict)
+    finally:
+        server.stop()
+
+
+def test_raw_line_counts_messages_not_the_omission_marker():
+    """trim_exchange() replaces bodies with '(N messages omitted ...)'.
+    len() on that string made /raw report the marker's length -- 37 msgs for
+    a 2-message restored conversation."""
+    assert A.saved_message_count({"messages": [{"role": "user"}] * 3}) == 3
+    assert A.saved_message_count(
+        {"messages": "(2 messages omitted in saved session)"}) == 2
+    assert A.saved_message_count({"messages": "something else"}) == 0
+    assert A.saved_message_count({}) == 0
+    assert A.saved_message_count(None) == 0
+
+
+def test_loading_a_cut_transcript_repairs_tool_pairing():
+    """A hand-trimmed session (cut mid tool-loop) used to restore silently
+    and then poison EVERY later request: llama.cpp's Jinja template and vLLM
+    reject an orphaned tool result or an unanswered tool_call, so the session
+    was bricked by the repair attempt that started all this."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        store = A.JsonSessionStore(".agent_sessions")
+
+        def call(cid):
+            return {"role": "assistant", "content": "working",
+                    "tool_calls": [{"id": cid, "type": "function",
+                                    "function": {"name": "read_file",
+                                                 "arguments": "{}"}}]}
+
+        Path(".agent_sessions/cut.json").write_text(json.dumps({
+            "id": "cut",
+            "messages": [
+                {"role": "tool", "tool_call_id": "GONE",
+                 "content": "orphaned by the trim"},
+                {"role": "user", "content": "do the thing"},
+                call("c1"),
+                {"role": "tool", "tool_call_id": "c1", "content": "result"},
+                call("c2"),                      # never answered
+            ],
+        }))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            assert agent._handle_command("/load cut") is True
+            text = output()
+        assert "no matching call" in text and "missing tool result" in text
+
+        # what actually goes on the wire must be well-formed
+        agent.conversation.append({"role": "user", "content": "keep going"})
+        agent._begin_user_turn()
+        server.push(*answer("ok"))
+        with recorded_console():
+            agent._native_turn(agent.conversation)
+        sent = server.last_request["messages"]
+        declared, answered = set(), set()
+        for message in sent:
+            if message["role"] == "assistant":
+                declared |= {c["id"] for c in message.get("tool_calls") or []}
+            elif message["role"] == "tool":
+                assert message["tool_call_id"] in declared, "orphan reached wire"
+                assert message["tool_call_id"] not in answered, "dup reached wire"
+                answered.add(message["tool_call_id"])
+        assert declared <= answered, "unanswered call reached wire"
+        assert "GONE" not in answered
+    finally:
+        server.stop()
+
+
+def test_repair_transcript_invariants():
+    """repair_transcript() must never emit an orphan, a duplicate result or
+    an unanswered call -- and must leave well-formed text alone."""
+    def call(cid):
+        return {"role": "assistant", "content": "w", "tool_calls":
+                [{"id": cid, "type": "function",
+                  "function": {"name": "f", "arguments": "{}"}}]}
+    def res(cid):
+        return {"role": "tool", "tool_call_id": cid, "content": "r"}
+    user = {"role": "user", "content": "q"}
+
+    def assert_wellformed(messages):
+        declared, answered = set(), set()
+        for message in messages:
+            if message["role"] == "assistant":
+                for c in message.get("tool_calls") or []:
+                    assert c["id"] not in declared
+                    declared.add(c["id"])
+            elif message["role"] == "tool":
+                assert message["tool_call_id"] in declared
+                assert message["tool_call_id"] not in answered
+                answered.add(message["tool_call_id"])
+        assert declared <= answered
+
+    clean = [user, call("a"), res("a"), user]
+    assert A.repair_transcript(clean)[0] == clean      # untouched
+    assert A.repair_transcript(clean)[1] == []
+
+    for broken in (
+        [res("X"), user],                     # orphan
+        [user, call("a")],                    # unanswered at end
+        [user, call("a"), res("a"), res("a"), user],   # duplicate
+        [user, call("a"), user, res("a"), user],       # filed late
+        [user, call("a"), res("a"), user, call("b"), call("c"), user],
+    ):
+        fixed, problems = A.repair_transcript(broken)
+        assert_wellformed(fixed)
+        assert problems, f"expected a note for {broken}"
+
+    # text-protocol sessions carry neither role and must be left alone
+    text_only = [user, {"role": "assistant", "content": "hi"}, user]
+    assert A.repair_transcript(text_only) == (text_only, [])
+    assert A.repair_transcript([]) == ([], [])
+
+    # repeated defects aggregate into one notice, not one per message: a
+    # blunt cut through a long tool-using transcript would otherwise print
+    # hundreds of lines
+    badly_cut = []
+    for n in range(30):
+        badly_cut += [user, call(f"a{n}")]
+    _, problems = A.repair_transcript(badly_cut)
+    assert len(problems) == 1, problems
+    assert problems[0].endswith("(30 times)"), problems
+
+
+def test_missing_and_empty_reasoning_fields_say_different_things():
+    """A save from this build always writes reasonings/exchanges, empty or
+    not, so their absence means a pre-feature or hand-trimmed file -- a
+    different fact from 'this session simply produced no reasoning'."""
+    server = FakeServer()
+    try:
+        Path(".agent_sessions").mkdir()
+        store = A.JsonSessionStore(".agent_sessions")
+        transcript = [{"role": "user", "content": "a question"},
+                      {"role": "assistant", "content": "an answer"}]
+
+        Path(".agent_sessions/trimmed.json").write_text(json.dumps(
+            {"id": "trimmed", "messages": transcript}))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            agent._handle_command("/load trimmed")
+        assert "predates reasoning/raw persistence" in output()
+
+        Path(".agent_sessions/quiet.json").write_text(json.dumps(
+            {"id": "quiet", "messages": transcript,
+             "reasonings": [], "exchanges": []}))
+        agent = make_agent(server, store=store)
+        with recorded_console(width=140) as output:
+            agent._handle_command("/load quiet")
+        text = output()
+        assert "predates" not in text
+        assert "no reasoning blocks or raw exchanges" in text
+    finally:
+        server.stop()
+
+
 def test_autosave_can_be_disabled():
     server = FakeServer()
     try:

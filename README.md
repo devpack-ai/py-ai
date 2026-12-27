@@ -313,7 +313,27 @@ can contain arbitrary model output and you open this in a browser.
 reasoning (interleaved by turn) and raw exchanges into the UI, and
 reactivates the skill it was recorded with. Saved requests drop their
 message bodies — repeating the whole history in every exchange would make
-files grow O(N²).
+files grow O(N²) — and their tool schemas, which are a constant several
+kilobytes repeated on every request; the tool *names* are kept, so `/raw`
+still reports how many tools were offered.
+
+**A session file is treated as untrusted input.** It can be hand-edited,
+trimmed to save space, written by an older build, or half-written by a
+crash, so `/load` validates the whole payload *before* touching the running
+conversation: an unusable file is refused and your current work is left
+exactly as it was. Repairable defects are fixed on the spot (a missing `id`
+falls back to the filename, a stray non-dict message is dropped) and
+reported as a `note:`. A file that cannot be read is named as what it is —
+`session X is corrupt (…), not missing`, or `empty (no fields at all)` —
+rather than sending you hunting for a session that was never saved, and
+`/sessions` lists the files it had to skip instead of hiding them.
+
+Native tool-call **pairing is repaired on load**. A transcript cut in the
+middle of a tool loop leaves an orphaned tool result or an unanswered
+`tool_calls` entry, and llama.cpp's Jinja template (and vLLM) refuse such a
+request outright — so a trimmed file used to restore happily and then brick
+every later turn. Orphaned and duplicate results are dropped and missing
+ones get a `[no result recorded…]` placeholder, each reported as a `note:`.
 
 ---
 

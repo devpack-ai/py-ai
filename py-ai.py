@@ -3078,12 +3078,191 @@ class SessionStore:
     def delete(self, session_id: str) -> bool:
         raise NotImplementedError
 
+    def describe(self, session_id: str) -> str:
+        """Why load() returned nothing, for the user-facing notice.
+
+        load() collapses 'no such session' and 'this file is not readable
+        JSON' into the same None, which made a corrupt session look like one
+        that was never saved. Backends with no file behind the id return
+        'missing'."""
+        return "missing"
+
+
+def repair_transcript(messages: list):
+    """(messages, problems) with native tool-call pairing made whole.
+
+    A native-protocol transcript must pair every assistant tool_calls entry
+    with a tool result, and every tool result with a preceding call --
+    llama.cpp's Jinja template and vLLM reject a request that does not.
+    Trimming a session file by hand (cutting mid tool-loop) or a crash
+    between a call and its result breaks that pairing SILENTLY: the session
+    restores happily and then every later request is refused, with the cause
+    sitting in a file nothing checks.
+
+    Orphaned and duplicate results are dropped; an unanswered call gets a
+    placeholder result rather than losing the assistant turn's text.
+    Text-protocol sessions carry neither role=="tool" nor tool_calls, so
+    this is a no-op for them.
+    """
+    # Counted, not appended one-per-message: a transcript trimmed by a blunt
+    # cut can break pairing hundreds of times, and one notice per break buries
+    # the fact under its own detail. The phrase is keyed verbatim and gets an
+    # "(n times)" suffix, which avoids getting singular/plural wrong.
+    counts: dict = {}
+
+    def note(phrase: str, how_many: int = 1) -> None:
+        counts[phrase] = counts.get(phrase, 0) + how_many
+
+    declared: set = set()
+    paired: list = []
+    answered: set = set()
+    for message in messages:
+        role = message.get("role")
+        if role == "assistant":
+            declared |= {c.get("id") for c in message.get("tool_calls") or []
+                         if isinstance(c, dict)}
+        elif role == "tool":
+            call_id = message.get("tool_call_id")
+            if call_id not in declared:
+                note("dropped a tool result with no matching call")
+                continue
+            if call_id in answered:
+                note("dropped a duplicate tool result")
+                continue
+            answered.add(call_id)
+        paired.append(message)
+
+    # every call still open needs a result before the next assistant turn
+    repaired: list = []
+    pending: list = []   # ids the current assistant turn still owes
+    placeholdered: set = set()
+
+    def close_pending() -> None:
+        repaired.extend(
+            {"role": "tool", "tool_call_id": owed,
+             "content": "[no result recorded for this call in the "
+                        "saved session]"}
+            for owed in pending)
+        placeholdered.update(pending)
+        note("added a missing tool result", len(pending))
+        pending.clear()
+
+    for message in paired:
+        call_id = message.get("tool_call_id")
+        if message.get("role") == "tool" and call_id in placeholdered:
+            # a real result that turned up after its placeholder (a result
+            # filed after a later user turn, say): keep the placeholder we
+            # already balanced, never send the same id twice
+            note("dropped a tool result filed out of order")
+            continue
+        if pending and (message.get("role") != "tool"
+                        or call_id not in pending):
+            close_pending()
+        repaired.append(message)
+        if message.get("role") == "tool":
+            if call_id in pending:
+                pending.remove(call_id)
+        elif message.get("role") == "assistant":
+            pending = [c.get("id") for c in message.get("tool_calls") or []
+                       if isinstance(c, dict)]
+    if pending:
+        close_pending()
+
+    problems = [
+        phrase if n == 1 else f"{phrase} ({n} times)"
+        for phrase, n in counts.items()
+    ]
+    return repaired, problems
+
+
+def normalize_session(data, fallback_id: str = ""):
+    """(payload, problems) for whatever SessionStore.load() returned.
+
+    A session file is untrusted input: hand-edited, trimmed to save space,
+    written by an older build, or half-written by a crash. _load_session()
+    used to apply it to the live agent FIRST and validate afterwards, so a
+    payload that raised halfway through left the current conversation
+    replaced by garbage and the process dead -- main() catches only
+    KeyboardInterrupt/RuntimeError, so there was no final autosave on the
+    way out. Everything fallible happens here, before any state moves.
+
+    Repairable defects are fixed quietly (a missing id falls back to the file
+    stem, a bare reasoning string becomes a record, a non-dict message is
+    dropped). Only genuinely unusable payloads are refused, and then via a
+    list of reasons rather than an exception.
+    """
+    problems: list = []
+    if not isinstance(data, dict):
+        return None, [f"expected a JSON object, found {type(data).__name__}"]
+
+    payload = dict(data)
+
+    session_id = payload.get("id")
+    if not (isinstance(session_id, str) and session_id.strip()):
+        if not fallback_id:
+            return None, ["no usable 'id' (and no filename to fall back on)"]
+        payload["id"] = fallback_id
+
+    messages = payload.get("messages")
+    if messages is None:
+        payload["messages"] = []
+    elif not isinstance(messages, list):
+        # assigning a str to the conversation would splice it into single
+        # characters, so this is fatal rather than coerced
+        return None, [f"'messages' must be a list, found {type(messages).__name__}"]
+    else:
+        keep = [m for m in messages if isinstance(m, dict)]
+        if len(keep) != len(messages):
+            problems.append(
+                f"dropped {len(messages) - len(keep)} malformed message(s)")
+        payload["messages"], transcript_problems = repair_transcript(keep)
+        problems.extend(transcript_problems)
+
+    # reasonings arrive either as {"turn","text"} records or, in older
+    # files, as bare strings; turn_reasonings indexes ["text"] unguarded
+    reasonings = payload.get("reasonings")
+    if reasonings is None:
+        payload["reasonings"] = []
+    elif not isinstance(reasonings, list):
+        payload["reasonings"] = []
+        problems.append("'reasonings' was not a list; ignored")
+    else:
+        normalized = []
+        for item in reasonings:
+            if isinstance(item, dict):
+                normalized.append({"turn": item.get("turn"),
+                                   "text": str(item.get("text") or "")})
+            else:
+                normalized.append({"turn": None, "text": str(item)})
+        payload["reasonings"] = normalized
+
+    exchanges = payload.get("exchanges")
+    if not isinstance(exchanges, list):
+        payload["exchanges"] = []
+        if exchanges is not None:
+            problems.append("'exchanges' was not a list; ignored")
+    else:
+        keep = [x for x in exchanges if isinstance(x, dict)]
+        if len(keep) != len(exchanges):
+            problems.append(
+                f"dropped {len(exchanges) - len(keep)} malformed exchange(s)")
+        payload["exchanges"] = keep
+
+    if payload.get("plan") is not None and not isinstance(payload["plan"], list):
+        payload["plan"] = []
+        problems.append("'plan' was not a list; ignored")
+
+    return payload, problems
+
 
 class JsonSessionStore(SessionStore):
     """One pretty-printed JSON file per session in a directory."""
 
     def __init__(self, directory: str = ".agent_sessions"):
         self.directory = Path(directory)
+        # [(session id, why)] for the files the last list() had to skip;
+        # collected there so surfacing them costs no extra directory walk
+        self.skipped: list[tuple] = []
 
     def _file(self, session_id: str) -> Path:
         return self.directory / f"{session_id}.json"
@@ -3100,20 +3279,69 @@ class JsonSessionStore(SessionStore):
         except (OSError, ValueError):
             return None
 
+    def describe(self, session_id: str) -> str:
+        """Why load() returned nothing usable: 'missing', 'corrupt (...)',
+        'unreadable (...)' or 'empty (no fields at all)'.
+
+        load() cannot tell these apart -- a damaged file and an absent one
+        are both None -- so a corrupt session looked like one that was never
+        saved. Only called when load() had nothing to give back, so the
+        'readable' fallback should be unreachable."""
+        path = self._file(session_id)
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            return "missing"
+        except OSError as err:
+            return f"unreadable ({err.strerror or err})"
+        try:
+            data = json.loads(text)
+        except ValueError as err:
+            return f"corrupt ({err})"
+        if not isinstance(data, dict):
+            return f"corrupt (expected a JSON object, found a " \
+                   f"{type(data).__name__})"
+        if not data:
+            return "empty (no fields at all)"
+        return "readable"
+
+    def unreadable(self) -> list[tuple]:
+        """[(session id, why)] for the *.json files the last list() skipped.
+
+        list() drops them so one bad file cannot hide every good session,
+        which left them invisible; /sessions calls this to say so. Read it
+        right after list(), which is what populates it."""
+        return list(self.skipped)
+
     def list(self) -> list[dict]:
         summaries = []
+        self.skipped = []
         for path in sorted(self.directory.glob("*.json")):
             try:
                 data = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue  # corrupt files are skipped, not fatal
+            except OSError as err:
+                # corrupt files are skipped, not fatal -- but remembered
+                self.skipped.append(
+                    (path.stem, f"unreadable ({err.strerror or err})"))
+                continue
+            except ValueError as err:
+                self.skipped.append((path.stem, f"corrupt ({err})"))
+                continue
+            if not isinstance(data, dict):
+                # parses fine but is no session (a stray [...] backup file in
+                # the sessions directory used to raise here and take down
+                # /sessions for every session, CLI and Textual alike)
+                self.skipped.append(
+                    (path.stem, f"corrupt (a {type(data).__name__}, not an object)"))
+                continue
+            messages = data.get("messages")
             summaries.append(
                 {
                     "id": data.get("id", path.stem),
                     "title": data.get("title", ""),
                     "updated": data.get("updated", ""),
                     "created": data.get("created", ""),
-                    "messages": len(data.get("messages", [])),
+                    "messages": len(messages) if isinstance(messages, list) else 0,
                 }
             )
         summaries.sort(key=lambda s: s["updated"], reverse=True)
@@ -3799,12 +4027,25 @@ class MemoryManager:
 
 def trim_exchange(ex: dict) -> dict:
     """Session-storable exchange: request kept minus the message bodies
-    (each request repeats the whole history -- storing them is O(N^2)),
-    SSE chunks dropped, result flattened to a plain dict."""
+    (each request repeats the whole history -- storing them is O(N^2)) and
+    minus the tool schemas (a constant ~7 KB repeated on EVERY request,
+    which measured 46.5% of a long session's file), SSE chunks dropped,
+    result flattened to a plain dict.
+
+    Tools survive as their names, so `len(request["tools"])` still counts
+    the tools offered -- a plain string marker would have made /raw print
+    the length of that string. Old files hold the full schema objects; both
+    shapes work with the display code."""
     request = dict(ex.get("request") or {})
     messages = request.get("messages")
     if isinstance(messages, list):
         request["messages"] = f"({len(messages)} messages omitted in saved session)"
+    tools = request.get("tools")
+    if isinstance(tools, list):
+        request["tools"] = [
+            t.get("function", {}).get("name", "?") if isinstance(t, dict) else "?"
+            for t in tools
+        ]
     result = ex.get("result")
     return {
         "request": request,
@@ -3817,6 +4058,22 @@ def trim_exchange(ex: dict) -> dict:
             "usage": result.usage,
         },
     }
+
+
+def saved_message_count(request: dict) -> int:
+    """How many messages a saved request carried, list or marker string.
+
+    trim_exchange() replaces the bodies with "(N messages omitted ...)";
+    len() on that string reported the length of the marker, so /raw said
+    "37 msgs" for a 2-message restored conversation."""
+    messages = (request or {}).get("messages")
+    if isinstance(messages, list):
+        return len(messages)
+    if isinstance(messages, str):
+        found = re.match(r"\((\d+) message", messages)
+        if found:
+            return int(found.group(1))
+    return 0
 
 
 def exchange_from_saved(saved: dict) -> dict:
@@ -5399,8 +5656,13 @@ class Agent:
             notice("sessions are disabled (no store configured)")
             return
         sessions = self.store.list()
+        # files list() had to skip: without this they are simply invisible,
+        # and the obvious conclusion is that the session was never saved
+        unreadable = getattr(self.store, "unreadable", lambda: [])()
         if not sessions:
             notice("no saved sessions")
+            for name, why in unreadable:
+                notice(f"  unreadable: {name}.json -- {why}")
             return
         self._session_listing = [s["id"] for s in sessions]
         table = Table(box=None, padding=(0, 2), title=None)
@@ -5414,6 +5676,8 @@ class Agent:
                 str(s["messages"]), s["title"],
             )
         console.print(table)
+        for name, why in unreadable:
+            notice(f"unreadable session file skipped: {name}.json -- {why}")
         notice("/load <n|id|last> restores one (* = current session)")
 
     def _load_session(self, ref: str) -> None:
@@ -5436,55 +5700,88 @@ class Agent:
             ref = listing[index]
         data = self.store.load(ref)
         if not data:
-            notice(f"session not found: {ref}")
+            # "not found" used to cover a file sitting right there but
+            # unreadable, which sent people hunting for a deleted session
+            # instead of repairing a damaged one
+            reason = self.store.describe(ref)
+            if reason == "missing":
+                notice(f"session not found: {ref}")
+            else:
+                log.warning("session %s is %s", ref, reason)
+                notice(f"session {ref} is {reason}, not missing")
+                notice("the current conversation was left untouched")
             return
-        self.conversation[:] = data.get("messages", [])
+        # Validate and stage EVERYTHING before a single field of the live
+        # agent moves. A payload that turns out to be unusable must leave the
+        # current conversation exactly as it was -- it is the only copy until
+        # the next autosave, and a raise past this point escapes main()
+        # without a final save.
+        payload, problems = normalize_session(data, fallback_id=ref)
+        if payload is None:
+            log.warning("refusing to load session %s: %s", ref,
+                        "; ".join(problems))
+            notice(f"session {ref} is unusable: {'; '.join(problems)}")
+            notice("the current conversation was left untouched")
+            return
+        for problem in problems:
+            notice(f"note: {problem}")
+
+        messages = payload["messages"]
+        reasonings = payload["reasonings"]
+        exchanges = [exchange_from_saved(e) for e in payload["exchanges"]]
+        plan, plan_task = payload.get("plan"), payload.get("plan_task", "")
+        # A save from this build always writes both keys, empty or not. Their
+        # ABSENCE therefore means a pre-feature file, or one that was trimmed
+        # by hand -- worth saying, and not the same as a session that simply
+        # produced no reasoning.
+        stripped = "reasonings" not in data and "exchanges" not in data
+
+        # -- nothing below this line is allowed to fail on the payload ------ #
+        self.conversation[:] = messages
         self.session = {
-            "id": data["id"], "created": data.get("created", ""),
+            "id": payload["id"], "created": payload.get("created", ""),
         }
         self._begin_user_turn()  # stale /think //raw state is dropped
-        self.session_reasonings = [
-            r if isinstance(r, dict) else {"turn": None, "text": r}
-            for r in data.get("reasonings", [])
-        ]
-        self.session_exchanges = list(data.get("exchanges", []))
+        self.session_reasonings = reasonings
+        self.session_exchanges = payload["exchanges"]
         # /think and /raw operate on the restored material
         self.turn_reasonings = [r["text"] for r in self.session_reasonings]
-        self.turn_exchanges = [
-            exchange_from_saved(e) for e in self.session_exchanges
-        ]
+        self.turn_exchanges = exchanges
         if self.conversation and not self.session_reasonings \
                 and not self.session_exchanges:
             notice(
                 "(this session predates reasoning/raw persistence; "
                 "only the transcript is restored)"
+                if stripped else
+                "(this session has no reasoning blocks or raw exchanges)"
             )
-        if data.get("protocol") and data["protocol"] != self.mode:
+        if payload.get("protocol") and payload["protocol"] != self.mode:
             notice(
-                f"note: session was recorded with the {data['protocol']} "
+                f"note: session was recorded with the {payload['protocol']} "
                 f"protocol; continuing with {self.mode}"
             )
         notice(
-            f"restored {data['id']}: {len(self.conversation)} messages"
-            + (f" \u00b7 \u201c{data.get('title', '')}\u201d" if data.get("title") else "")
+            f"restored {payload['id']}: {len(self.conversation)} messages"
+            + (f" \u00b7 \u201c{payload.get('title', '')}\u201d" if payload.get("title") else "")
         )
-        self.session_title = str(data.get("title") or "")
-        if data.get("model") and data["model"] != self.client.model:
+        self.session_title = str(payload.get("title") or "")
+        if payload.get("model") and payload["model"] != self.client.model:
             notice(
-                f"note: this session was recorded with {data['model']}; "
+                f"note: this session was recorded with {payload['model']}; "
                 f"continuing with {self.client.model} (/model to switch)"
             )
-        if data.get("plan"):
-            self.plan.from_list(data["plan"], data.get("plan_task", ""))
+        if payload.get("plan"):
+            self.plan.from_list(plan, plan_task)
             notice(f"plan restored: {self.plan.progress()} done")
             self._plan_notify()
-        if self.skills is not None and data.get("skill"):
-            notice(self.skills.activate(data["skill"]))
+        if self.skills is not None and isinstance(payload.get("skill"), str) \
+                and payload["skill"].strip():
+            notice(self.skills.activate(payload["skill"]))
             if SKILL_SINK is not None:
                 SKILL_SINK(self.skills.active_name)
         self._replay()
         if SESSION_SINK is not None:
-            SESSION_SINK({"kind": "load", "session": data})
+            SESSION_SINK({"kind": "load", "session": payload})
 
     def _skill_prompt(self) -> str:
         description = getattr(self.skills, "active_description", "")
@@ -8061,7 +8358,7 @@ class Agent:
         exchanges = self._turn_exchange_list()
         last = exchanges[-1] if exchanges else {}
         request = last.get("request") or {}
-        req_bits = [f"{len(request.get('messages', []))} msgs"]
+        req_bits = [f"{saved_message_count(request)} msgs"]
         if request.get("tools"):
             req_bits.append(f"{len(request['tools'])} tools")
         if last.get("error"):
@@ -9811,6 +10108,12 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                     else "autosave OFF"
                 )
                 base = f"{len(self._session_ids)} session(s) \u00b7 {autosave}"
+                # list() drops files it cannot parse; say so instead of
+                # letting a damaged session look like it was never saved
+                skipped = getattr(store, "unreadable", lambda: [])()
+                if skipped:
+                    base += (f" \u00b7 {len(skipped)} unreadable: "
+                             + ", ".join(name for name, _ in skipped))
                 if note:
                     base += f" \u00b7 {note}"
                 status.update(Text(base))
