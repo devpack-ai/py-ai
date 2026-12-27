@@ -6180,13 +6180,16 @@ class Agent:
             result = None
             for conn_attempt in range(2):
                 start = time.monotonic()
+                # {"level":..,"reason":..} needs ~30 tokens; a slow local
+                # model must not sit generating for long. Via _ceiling() like
+                # every other request, so a user ceiling holds here too.
+                risk_cap = self._ceiling(96, room=self._payload_room(payload))
                 try:
                     result = self.client.stream_chat(
                         payload,
                         None,
                         _SilentPrinter(self.client.model),
-                        96,  # {"level":..,"reason":..} needs ~30 tokens; a
-                        # slow local model must not sit generating for long
+                        risk_cap,
                         extra=self.extra_body or None,
                         interrupt_check=lambda: (
                             time.monotonic() - start > 15.0  # hard t/o

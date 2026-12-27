@@ -356,6 +356,14 @@ def test_model_risk_classifier_is_bounded():
         assert (level, reason) == ("medium", "edits")
         assert server.count == 1                     # ONE request
         assert server.last_request["max_tokens"] <= 96  # hard cap
+        # A user ceiling applies here too: this call goes through _ceiling(),
+        # not a bare constant (one-shot calls that skip it silently ignore
+        # /max-tokens, which is the whole point of the helper).
+        server.reset()
+        tight = make_agent(server, risk_classifier="model", max_tokens=40)
+        server.push(*risk_json("low", "harmless"))
+        assert tight._assess_risk('read_file({"path": "a"})')[0] == "low"
+        assert server.last_request["max_tokens"] == 40
         # a thinking model that never emits JSON: level recovered from reasoning
         server.reset()
         server.push(delta({"reasoning_content": "weighing it... low risk"},
