@@ -2576,6 +2576,37 @@ class UserInterrupted(Exception):
     """The user pressed ESC while the model was generating."""
 
 
+# Error codes and collocations that unambiguously mean "this request is too
+# big for the window"; they match on their own.
+CONTEXT_OVERFLOW_CODES = (
+    "context_length_exceeded",
+    "exceed_context_size_error",
+    "context_window_exceeded",
+    "context_limit_exceeded",
+    "prompt_is_too_long",
+)
+CONTEXT_OVERFLOW_PHRASES = (
+    "maximum context length",
+    "maximum context size",
+    "context length exceeded",
+    "exceeds the available context",
+    "exceeds the context",
+    "exceed the context",
+    "context window is full",
+    "context window exceeded",
+    "out of context",
+    "no room in the context",
+    "prompt is too long",
+)
+# Weaker words, honoured only NEXT TO "context". Matching "context" plus any
+# of size/length/window was too loose: a 400 about something else that merely
+# mentioned a context length was read as an overflow, and the recovery for
+# overflow SILENTLY TRUNCATES the largest tool result -- destroying data to fix
+# a problem the server never reported. "maximum"/"reduce" alone are equally
+# too weak: every sampler-range complaint contains one of them.
+CONTEXT_OVERFLOW_WORDS = ("exceed", "overflow", "too large", "too long")
+
+
 def is_context_overflow(body: str) -> bool:
     """True if a 400 body reports the request exceeding the context window.
 
@@ -2583,12 +2614,19 @@ def is_context_overflow(body: str) -> bool:
     vLLM/OpenAI: "maximum context length is N tokens" / context_length_exceeded
     Maya / Strata: {"error": {"type": "invalid_request_error", "message": "prompt (63255 tokens)
            + max tokens (65536) exceeds the context (128000); requests are never truncated"}}
+
+    Deliberately conservative in the ambiguous middle: a missed overflow costs
+    one clear error, a false one silently eats the biggest tool result.
     """
     b = body.lower()
-    #if ("exceed_context" in b) or ("context_length_exceeded" in b):
-    if ("context" in b) and ("exceed" in b):
+    # codes and set phrases are specific enough to decide on their own ("prompt
+    # is too long" does not even contain the word "context")
+    if any(code in b for code in CONTEXT_OVERFLOW_CODES):
         return True
-    return "context" in b and ("size" in b or "length" in b or "window" in b)
+    if any(phrase in b for phrase in CONTEXT_OVERFLOW_PHRASES):
+        return True
+    # weaker wording needs the word "context" beside it
+    return "context" in b and any(word in b for word in CONTEXT_OVERFLOW_WORDS)
 
 
 def shrink_largest_tool_result(messages: list[dict], min_size: int = 2000) -> bool:
@@ -4635,6 +4673,77 @@ def probe_sampler_settings(base_url: str, api_key: str) -> dict:
 # an OpenAI-style name in their defaults blob instead.
 SERVER_MAX_TOKENS_KEYS = ("n_predict", "max_tokens", "max_completion_tokens")
 
+# A response is not free: it competes with the prompt for the same window.
+# With no ceiling of ours (the default) and an unbounded server n_predict,
+# nothing stopped a reply from eating the window and coming back truncated
+# with finish_reason == 'length'. These two numbers are the reservation:
+# never hand the model less than MIN_OUTPUT_ROOM (below that a reasoning
+# model cannot even finish thinking), and keep PROMPT_SLACK for the
+# template/bos/markup tokens the chat wrapper adds around `messages` --
+# estimate_tokens sees only our JSON, so the server always counts a few more.
+MIN_OUTPUT_ROOM = 256
+PROMPT_SLACK = 256
+
+# Largest per-response ceiling we consider sane for a given window, as a
+# fraction of it. A ceiling is a promise about the ANSWER, and the prompt has
+# to fit in what is left; at 0.75 of an 8k window that promise leaves ~2k for
+# the conversation, which is already thin. One number, used by the CLI guard,
+# by /max-tokens and by the advice in the truncation notices -- the guard and
+# its advice used to disagree (rejecting at 1.0x ctx while telling the user to
+# stay under 0.75x, so 0.9x passed a check that guaranteed a full window).
+CEILING_CTX_FRACTION = 0.75
+
+
+def max_ceiling_for_ctx(ctx_size: Optional[int], overhead: int = 0) -> Optional[int]:
+    """The largest per-response output ceiling that still leaves a prompt
+    room to live in, or None when the window is unknown.
+
+    `overhead` is what the request carries besides the conversation -- the
+    system prompt and the native tool schemas, ~1.8k tokens here -- which the
+    caller may not know yet (the CLI runs before the registry exists), hence
+    the default of 0.
+    """
+    if not ctx_size or ctx_size <= 0:
+        return None
+    return max(MIN_OUTPUT_ROOM,
+               int(int(ctx_size) * CEILING_CTX_FRACTION) - max(0, int(overhead)))
+
+
+def output_room(ctx_size: Optional[int], est_prompt: int) -> Optional[int]:
+    """Tokens left for the answer, or None when the window is unknown.
+
+    Negative when the prompt already overflows: callers must read that as
+    'no room', never as a ceiling to send (a negative max_tokens would be
+    rejected, or worse, taken as 'unbounded' by a lenient server).
+    """
+    if not ctx_size or ctx_size <= 0:
+        return None
+    return int(ctx_size) - int(est_prompt) - PROMPT_SLACK
+
+
+def clamp_to_room(ceiling: Optional[int], room: Optional[int]) -> Optional[int]:
+    """Lower an output ceiling to what the context window can actually pay
+    for. Only ever lowers, and never invents one.
+
+    Inventing a ceiling where the user asked for none would override a
+    server-side default the operator chose on purpose (llama-server
+    --npredict, vLLM's max_model_len minus the prompt), so `None` passes
+    through untouched. Given a real ceiling, tightening it is what a ceiling
+    means: a server that stops at a number we sent is at least an honest,
+    nameable truncation instead of a 400 from the strict ones ("prompt + max
+    tokens exceeds the context").
+
+    Below MIN_OUTPUT_ROOM it steps aside entirely rather than clamping: a
+    40-token ceiling would 'succeed' with a useless answer, whereas leaving
+    the number alone lets a strict server reject the request and the overflow
+    recovery free context by shrinking the largest tool result.
+    """
+    if ceiling is None or room is None:
+        return ceiling
+    if room < MIN_OUTPUT_ROOM:
+        return ceiling
+    return min(ceiling, room)
+
 
 def server_max_tokens(settings: dict) -> Optional[int]:
     """The per-response output ceiling the endpoint applies by itself, read
@@ -5876,13 +5985,19 @@ class Agent:
         try:
             log.info("compressing %d turns (keeping %d)", summarized_n,
                      len(tail))
+            # Bounded on purpose: a summary is small, and a thinking model
+            # must not burn a huge budget reasoning into an empty answer.
+            # cap_label makes a truncation here say so -- this runs with
+            # record=False, so without it a half-written summary would become
+            # the conversation's memory in silence.
             result = self._stream_with_recovery(
                 [{"role": "user", "content": summary_prompt}],
                 native_tools=False,
-                max_tokens_cap=2048,  # bounded: a summary is small, and a
-                record=False,          # thinking model must not burn a huge
-            )                          # budget; and this isn't a real turn
-        except UserInterrupted:        # budget reasoning into an empty answer
+                max_tokens_cap=2048,
+                record=False,
+                cap_label="summary",
+            )
+        except UserInterrupted:
             notice("compression cancelled -- context unchanged")
             return None
         except Exception as err:
@@ -5992,8 +6107,20 @@ class Agent:
         if value == 0:
             notice("max_tokens: server default (the field is left off the "
                    "request; llama.cpp n_predict, vLLM max_model_len, ...)")
-        else:
-            notice(f"max_tokens: {value} (per-response output ceiling)")
+            return
+        notice(f"max_tokens: {value:,} (per-response output ceiling)")
+        # Warn, do not refuse: this is a live knob and the request-time clamp
+        # already keeps the wire value inside the window. The CLI guard has
+        # the same limit, so the two surfaces no longer disagree about what is
+        # too big -- and the number quoted here is the number the advice uses.
+        ctx_size = getattr(self.tracker, "ctx_size", None)
+        limit = max_ceiling_for_ctx(ctx_size)
+        if limit is not None and value > limit:
+            notice(f"\u26a0 that is more than {limit:,}, the largest ceiling "
+                   f"recommended for a {ctx_size:,}-token window: a reply "
+                   "that long leaves little room for the prompt. Requests "
+                   f"will be capped to the room actually left (/compact frees "
+                   "context).")
 
     def _autocompress_command(self, arg: str) -> None:
         arg = arg.strip()
@@ -6998,10 +7125,16 @@ class Agent:
         ]
         notice("planning...")
         start = time.monotonic()
+        plan_cap = self._ceiling(PLAN_GENERATE_CAP,
+                                 room=self._payload_room(payload))
         try:
             result = self.client.stream_chat(
                 payload, None, _SilentPrinter(self.client.model),
-                PLAN_GENERATE_CAP,
+                # via _ceiling(), not the raw constant: a user ceiling is a
+                # ceiling on EVERY request we make, not just the main turn --
+                # a 600-token plan generation on a 300-token allowance would
+                # otherwise be refused (or silently over-run) the limit.
+                plan_cap,
                 extra=self.extra_body or None,
                 interrupt_check=lambda: time.monotonic() - start > 60.0,
             )
@@ -7012,6 +7145,10 @@ class Agent:
         except Exception as err:
             notice(f"planning failed: {err.__class__.__name__}")
             return False
+        if result.finish_reason == "length":
+            # A cut-off plan is truncated JSON: the parse below then falls
+            # back to a numbered-list scan and yields a silently short plan.
+            self._warn_length_finish(plan_cap, plan_cap, None, "plan")
         text, _ = strip_think(result.content)
         text = re.sub(r"^```\w*|```$", "", text.strip()).strip()
         steps: list = []
@@ -7486,10 +7623,15 @@ class Agent:
                 ensure_ascii=False)},
         ]
         start = time.monotonic()
+        critique_cap = self._ceiling(VERIFY_CRITIQUE_CAP,
+                                     room=self._payload_room(payload))
         try:
             result = self.client.stream_chat(
                 payload, None, _SilentPrinter(self.client.model),
-                VERIFY_CRITIQUE_CAP,
+                # same rule as the plan call: the user's ceiling applies to
+                # every request, and the room check keeps a long answer
+                # (CANDIDATE_ANSWER is fed whole) from blowing the window.
+                critique_cap,
                 extra=self.extra_body or None,
                 interrupt_check=lambda: time.monotonic() - start > 30.0,
             )
@@ -7499,6 +7641,12 @@ class Agent:
         except Exception as err:
             log.warning("verify: critique call failed: %s", err.__class__.__name__)
             return None
+        if result.finish_reason == "length":
+            # Kept quiet (a critique hitting its small bound is normal, and
+            # /verify must not nag), but recorded: the JSON below is then
+            # truncated and the score comes from the regex fallback.
+            log.warning("verify: critique truncated at max_tokens=%s; score "
+                        "may come from the loose fallback", critique_cap)
         self._verify_spent += (
             (result.usage or {}).get("completion_tokens")
             or estimate_tokens(result.content or "")
@@ -7996,15 +8144,22 @@ class Agent:
         self._forced_final_used = True
         notice(f"{reason} -- asking for a final answer with tools disabled")
         log.info("forced final turn: %s", reason)
+        # This reply IS the turn's answer, not a utility call, so the user's
+        # ceiling wins over our 1024 cost bound when they set one: /max-tokens
+        # only ever clamps a cap DOWNWARD, and a user who asked for 8192 was
+        # told to "raise /max-tokens" while we sent 1024 no matter what they
+        # raised it to. Label the request only when the 1024 default is what
+        # is in force, so the notice names the right owner of the limit.
+        user_ceiling = (self.max_tokens
+                        if self.max_tokens and self.max_tokens > 0 else None)
         try:
             result = self._stream_with_recovery(
                 list(conversation) + [
                     {"role": "user", "content": FORCED_FINAL_PROMPT}
                 ],
                 native_tools=False,
-                # bounded like the summary call; _ceiling() still clamps it
-                # to a user-set /max-tokens when there is one
-                max_tokens_cap=1024,
+                max_tokens_cap=user_ceiling or 1024,
+                cap_label="" if user_ceiling else "final-answer",
             )
         except UserInterrupted:
             notice("final answer cancelled")
@@ -8499,6 +8654,71 @@ class Agent:
             "length)."
         )
 
+    def _warn_length_finish(self, ceiling: Optional[int],
+                            wanted: Optional[int], room: Optional[int],
+                            cap_label: str = "") -> None:
+        """Explain a finish_reason == 'length' by who actually set the limit.
+
+        Three different numbers can stop a response, and the old code read the
+        wrong one: it branched on `self.max_tokens` (the user's *preference*)
+        while the request may have carried an internal cap (summary 2048,
+        forced-final 1024). With the preference at its 0 default, a 1024-token
+        final answer was reported as 'the response filled the context window'
+        tens of thousands of tokens from the limit -- advice that cannot work,
+        since /max-tokens only ever clamps our caps downward.
+
+        So pass the number that went ON THE WIRE (`ceiling`), the preference it
+        derives from (`wanted`) and the room the window had (`room`), and let
+        each cause say what it is:
+          * our own internal cap  -> nobody's fault, nothing to raise;
+          * a ceiling the window squeezed down -> free context, don't /max-tokens;
+          * the user's ceiling    -> raise it with /max-tokens;
+          * no ceiling at all     -> the server's default, or the window itself.
+        """
+        if cap_label:
+            if wanted is not None and ceiling < wanted:
+                # The window squeezed our cap down: then the context really is
+                # the constraint, and /compact is the advice that works.
+                log.warning("%s call truncated to the %d tokens the window "
+                            "had left (cap was %s)", cap_label, room or 0,
+                            wanted)
+                notice(
+                    f"\u26a0 the {cap_label} request was cut off with only "
+                    f"{room:,} tokens left in the context window, so its "
+                    "result is partial. Free context (/compact) to give it "
+                    "room."
+                )
+                return
+            notice(
+                f"\u26a0 the {cap_label} request hit its own "
+                + (f"{ceiling}-token" if ceiling else "server")
+                + " ceiling and was cut off, so its result is partial. That "
+                "limit is one we set on this kind of request -- not your "
+                "/max-tokens and not the context window, so neither is worth "
+                "changing over it."
+            )
+            return
+        if ceiling:
+            log.warning("response truncated at max_tokens=%d", ceiling)
+            if wanted is not None and ceiling < wanted:
+                # The window, not the user, set that number: telling them to
+                # raise /max-tokens would send them after the wrong knob.
+                notice(
+                    f"\u26a0 response hit the max_tokens ceiling ({ceiling}) "
+                    f"and was cut off. Only {room:,} tokens were left in the "
+                    f"context window, so that is what was sent instead of "
+                    f"{wanted:,}: free context (/compact) rather than raising "
+                    "/max-tokens."
+                )
+            else:
+                notice(
+                    f"\u26a0 response hit the max_tokens ceiling ({ceiling}) "
+                    "and was cut off. Raise it with /max-tokens <n> (useful "
+                    "for reasoning models that think at length)."
+                )
+            return
+        self._warn_server_truncation()
+
     def config_entries(self) -> list:
         """The effective agent flags, as (label, value, description) rows.
         Read from live state, so mid-session changes (/approval, /system,
@@ -8776,7 +8996,21 @@ class Agent:
         self.expanded = "res" if answer else None
 
     # --- streaming with recovery (retries, DRY, backoff) --------------------- #
-    def _ceiling(self, cap: Optional[int] = None) -> Optional[int]:
+    def _request_room(self, est_prompt: int) -> Optional[int]:
+        """Room left for the answer on a request whose prompt measures
+        `est_prompt`. None when the window is unknown (no --ctx-size and the
+        endpoint publishes nothing), which every caller treats as 'do not
+        clamp': guessing a window would truncate answers that fit."""
+        return output_room(getattr(self.tracker, "ctx_size", None), est_prompt)
+
+    def _payload_room(self, messages: list[dict]) -> Optional[int]:
+        """_request_room for a standalone payload (plan, critique, risk): the
+        same measurement, so a one-shot call is judged on the prompt it will
+        actually send rather than the conversation it is not part of."""
+        return self._request_room(estimate_tokens(json.dumps(messages)))
+
+    def _ceiling(self, cap: Optional[int] = None,
+                 room: Optional[int] = None) -> Optional[int]:
         """The max_tokens to put on one request, or None for 'omit it and
         let the server decide'.
 
@@ -8785,18 +9019,35 @@ class Agent:
         on its own -- those small bounds are about cost, not about the
         user's output budget, and must not be swallowed by 0. With a real
         ceiling set, the tighter of the two wins, as before.
+
+        `room` (see _request_room) additionally clamps the result to what the
+        context window can actually pay for. Omitted, there is no clamping,
+        so the preference alone decides.
         """
         if cap is not None and cap > 0:
             if self.max_tokens and self.max_tokens > 0:
-                return min(cap, self.max_tokens)
-            return cap
-        return self.max_tokens if self.max_tokens and self.max_tokens > 0 else None
+                return clamp_to_room(min(cap, self.max_tokens), room)
+            return clamp_to_room(cap, room)
+        return clamp_to_room(
+            self.max_tokens if self.max_tokens and self.max_tokens > 0
+            else None,
+            room,
+        )
 
     def _stream_with_recovery(
         self, messages: list[dict], native_tools: bool,
         max_tokens_cap: Optional[int] = None,
         record: bool = True,
+        cap_label: str = "",
     ) -> TurnResult:
+        """Stream one request with the full recovery ladder.
+
+        `cap_label` names an internal cap ("summary", "final-answer", ...) so
+        a truncation can be blamed on the right thing: a ceiling WE chose for
+        cost is neither the user's /max-tokens nor the context window, and
+        telling the user to raise /max-tokens or /compact for it sends them
+        after a cause that cannot fix it.
+        """
         dry_params = dict(self.user_dry_params)
         extra_body = dict(self.extra_body)
         temperature = self.temperature
@@ -8807,27 +9058,51 @@ class Agent:
         include_usage = True
         attempt = 0  # counts failed *generations*; param rejections are free
 
-        if self.tracker.ctx_size:
-            est_prompt = estimate_tokens(json.dumps(messages))
-            if est_prompt > self.tracker.ctx_size * 0.9:
-                notice(
-                    f"warning: request is ~{est_prompt:,} tok, close to or "
-                    f"over the context window ({self.tracker.ctx_size:,})"
-                )
+        # Tokens the prompt will occupy, INCLUDING the native tool schemas:
+        # they travel in the request body but live outside `messages`, so
+        # estimating from the messages alone under-counts by ~1.8k here and
+        # every room calculation below would be too optimistic. The schema
+        # cost is measured once (the tool set does not change mid-request);
+        # the message cost is measured per attempt, because the recovery paths
+        # mutate `messages` between tries -- overflow shrinks the largest tool
+        # result, a collapse appends a nudge -- and a stale figure would clamp
+        # the retry to the wrong room.
+        schema_cost = (estimate_tokens(json.dumps(self._openai_tools()))
+                       if native_tools else 0)
+        warned_full = False
 
         while True:
+            est_prompt = (estimate_tokens(json.dumps(messages))
+                          + schema_cost)
+            if self.tracker.ctx_size and not warned_full:
+                if est_prompt > self.tracker.ctx_size * 0.9:
+                    warned_full = True
+                    notice(
+                        f"warning: request is ~{est_prompt:,} tok, close to "
+                        f"or over the context window "
+                        f"({self.tracker.ctx_size:,})"
+                    )
             printer = StreamPrinter(self.client.model, self.reasoning_mode)
             extra: dict = dict(dry_params)
             if temperature is not None:
                 extra["temperature"] = temperature
             extra = merge_extra(extra, extra_body)
+            # What goes on the wire, and the room the window really has for
+            # it. Both are recomputed per attempt: a retry after a context
+            # overflow has a smaller prompt, and the truncation notice must
+            # quote the value that was actually sent.
+            room = self._request_room(est_prompt)
+            ceiling = self._ceiling(max_tokens_cap, room=room)
+            # The un-clamped preference, so the notice can tell "you set this
+            # number" apart from "the window left us this number".
+            wanted = self._ceiling(max_tokens_cap)
             try:
                 with EscWatcher() as esc_pressed:
                     result = self.client.stream_chat(
                         messages,
                         self._openai_tools() if native_tools else None,
                         printer,
-                        self._ceiling(max_tokens_cap),
+                        ceiling,
                         extra=extra,
                         include_usage=include_usage,
                         interrupt_check=esc_pressed,
@@ -8870,21 +9145,13 @@ class Agent:
                     # distill) do NOT represent the conversation's footprint,
                     # so they must not overwrite the ctx-occupancy stats line
                     self.tracker.record(messages, result)
-                    if result.finish_reason == "length":
-                        # 'length' with no ceiling of ours means the server
-                        # ran out of its own default budget, not ours
-                        if self.max_tokens and self.max_tokens > 0:
-                            log.warning(
-                                "response truncated at max_tokens=%d",
-                                self.max_tokens)
-                            notice(
-                                f"\u26a0 response hit the max_tokens ceiling "
-                                f"({self.max_tokens}) and was cut off. Raise "
-                                f"it with /max-tokens <n> (useful for "
-                                f"reasoning models that think at length)."
-                            )
-                        else:
-                            self._warn_server_truncation()
+                if result.finish_reason == "length" and (record or cap_label):
+                    # Unlabelled internal calls (the critique, the risk probe)
+                    # are bounded on purpose and hitting that bound is normal,
+                    # so they stay silent as before. A LABELLED one warns even
+                    # with record=False: a silently half-summarized history
+                    # corrupts every later turn.
+                    self._warn_length_finish(ceiling, wanted, room, cap_label)
                 return result
             except UserInterrupted:
                 printer.abort()
@@ -11363,35 +11630,67 @@ def main() -> None:
     # server settings
     server_settings = probe_sampler_settings(args.base_url, api_key)
 
-    # max-tokens vs context size check (skipped when 0: no ceiling of ours,
-    # the server cannot be asked to exceed a limit we never set)
-    if ctx_size and args.max_tokens and ctx_size <= args.max_tokens:
-        console.print(Text(f"The max-tokens value ({args.max_tokens}), exceed the context ({ctx_size})", style="red"))
-        console.print(Text(f"Please enter a lower value than {ctx_size*0.75} ", style="red"))
-
-        setup_line_editing()
-        input_prompt = build_input_prompt()
-
-        def get_user_message() -> Optional[str]:
-            while True:
+    # max-tokens vs context size: a ceiling is a promise about the ANSWER, and
+    # the prompt must fit in what is left of the same window. Skipped when 0:
+    # no ceiling of ours, so the server cannot be asked to exceed a limit we
+    # never set.
+    #
+    # One threshold (max_ceiling_for_ctx) for the check, the advice and the
+    # fallback -- previously the guard fired at 1.0x ctx while the message told
+    # the user to stay under 0.75x, so a 0.9x value passed a check that still
+    # left no room for the prompt. And the retry loop caught every exception
+    # including the TypeError from int(None) on EOF, so Ctrl-D or a piped stdin
+    # (batch runs, --task-file) spun forever instead of starting.
+    ceiling_limit = max_ceiling_for_ctx(ctx_size)
+    if (ctx_size and args.max_tokens and ceiling_limit
+            and args.max_tokens > ceiling_limit):
+        console.print(Text(
+            f"--max-tokens {args.max_tokens:,} is too large for a "
+            f"{ctx_size:,}-token context window: a reply that long leaves no "
+            f"room for the prompt (system prompt and tool schemas alone take "
+            f"~1.8k). Use at most {ceiling_limit:,}.",
+            style="orange1"))
+        settled = False
+        if not sys.stdin or not sys.stdin.isatty():
+            console.print(Text(
+                f"(no terminal to ask in: clamping to {ceiling_limit:,})",
+                style="grey58"))
+            args.max_tokens = ceiling_limit
+            settled = True
+        else:
+            setup_line_editing()
+            input_prompt = build_input_prompt()
+            for _ in range(3):
                 try:
                     line = input(input_prompt)
-                except EOFError:
-                    return None
-                if line.strip():
-                    return line  # blank lines just re-prompt
-
-        while True:
-            try:
-                max_t = int(get_user_message())
-                if max_t > ctx_size*0.75:
-                    raise
-                args.max_tokens = max_t
-                break
-            except ValueError:
-                console.print(Text(f"Please enter a numerical lower value than {ctx_size*0.75} ", style="orange1"))
-            except:
-                console.print(Text(f"Please enter a lower value than {ctx_size*0.75} ", style="orange1"))
+                except (EOFError, KeyboardInterrupt):
+                    break
+                try:
+                    value = int(line.strip())
+                except ValueError:
+                    console.print(Text(
+                        f"enter a number between 1 and {ceiling_limit:,} "
+                        "(0 leaves the ceiling to the server)",
+                        style="orange1"))
+                    continue
+                if value == 0:
+                    args.max_tokens = 0
+                    settled = True
+                    break
+                if 0 < value <= ceiling_limit:
+                    args.max_tokens = value
+                    settled = True
+                    break
+                console.print(Text(
+                    f"enter a number between 1 and {ceiling_limit:,}",
+                    style="orange1"))
+            if not settled:
+                console.print(Text(
+                    f"clamping to {ceiling_limit:,} "
+                    "(change it later with /max-tokens)", style="grey58"))
+                args.max_tokens = ceiling_limit
+        log.info("max_tokens adjusted to %d for a %d-token context",
+                 args.max_tokens, ctx_size)
 
     # tasks ?
     if tasks:

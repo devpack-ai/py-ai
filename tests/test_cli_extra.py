@@ -129,6 +129,53 @@ def test_negative_max_tokens_is_rejected():
         server.stop()
 
 
+def test_oversized_max_tokens_is_clamped_not_fatal():
+    """A ceiling near the window size leaves no room for the prompt. The old
+    guard fired only at 1.0x ctx while telling the user to stay under 0.75x
+    (so 0.9x passed a check that guaranteed a full window), and its retry loop
+    caught every exception including the TypeError from int(None) at EOF -- so
+    a piped or closed stdin (batch runs, --task-file, CI) spun forever instead
+    of starting."""
+    server = FakeServer()
+    try:
+        server.push(*answer("ok"))
+        completed = run_cli(server, "--no-autosave", "--ctx-size", "8192",
+                            "--max-tokens", "9000", message="hi\n")
+        assert completed.returncode == 0, completed.stderr[-400:]
+        limit = A.max_ceiling_for_ctx(8192)
+        assert f"{limit:,}" in completed.stdout, completed.stdout[-600:]
+        sent = server.last_request.get("max_tokens")
+        assert sent is not None and sent <= limit, sent
+    finally:
+        server.stop()
+
+
+def test_oversized_max_tokens_survives_a_closed_stdin():
+    """The exact hang: no terminal to ask in. Must start, clamp and exit."""
+    server = FakeServer()
+    try:
+        server.push(*answer("ok"))
+        completed = run_cli(server, "--no-autosave", "--ctx-size", "8192",
+                            "--max-tokens", "9000", message="")
+        assert completed.returncode == 0, completed.stderr[-400:]
+        assert "no terminal" in completed.stdout, completed.stdout[-600:]
+    finally:
+        server.stop()
+
+
+def test_a_sane_max_tokens_is_left_alone():
+    server = FakeServer()
+    try:
+        server.push(*answer("ok"))
+        completed = run_cli(server, "--no-autosave", "--ctx-size", "8192",
+                            "--max-tokens", "4096", message="hi\n")
+        assert completed.returncode == 0, completed.stderr[-400:]
+        assert "too large" not in completed.stdout
+        assert server.last_request.get("max_tokens") == 4096
+    finally:
+        server.stop()
+
+
 def test_system_file_flag_sets_the_prompt():
     server = FakeServer()
     try:

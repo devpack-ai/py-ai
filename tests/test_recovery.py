@@ -47,6 +47,27 @@ def test_context_overflow_detection():
     assert A.is_context_overflow("exceed_context_size_error") is True
     assert A.is_context_overflow("invalid api key") is False
     assert A.is_context_overflow("unknown field 'dry_base'") is False
+    # the Maya/Strata wording quoted in the docstring
+    assert A.is_context_overflow(
+        '{"error": {"type": "invalid_request_error", "message": "prompt '
+        '(63255 tokens) + max tokens (65536) exceeds the context (128000); '
+        'requests are never truncated"}}') is True
+    # no 'context' word at all, still an overflow
+    assert A.is_context_overflow("prompt is too long: 200000 tokens") is True
+    assert A.is_context_overflow("context window is full") is True
+
+    # A false positive is expensive: the recovery for overflow silently
+    # truncates the largest tool result, destroying data over a problem the
+    # server never reported. The old matcher accepted any body mentioning
+    # "context" next to size/length/window, so these used to read as overflow.
+    for unrelated in (
+        "temperature must be at most 2.0",
+        "failed to apply the chat template: unexpected token",
+        "the context length parameter must be positive",
+        "max_tokens must be a positive integer",
+        "unknown model: no such length in the registry",
+    ):
+        assert A.is_context_overflow(unrelated) is False, unrelated
 
 
 def test_shrink_largest_tool_result():

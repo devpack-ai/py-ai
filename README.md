@@ -383,17 +383,39 @@ parameter      server default   request override (CLI)   description
 n_predict               2048                      300   server default max tokens to generate
 ```
 
-A cut-off reply says which limit was hit: `⚠ response hit the max_tokens
-ceiling (300)` when it was yours, or `⚠ the response was cut off by the
-server's own max-tokens default (2048)` when it was the server's — and if
-`n_predict` is `-1`, that notice points at the context window instead, since
-no output limit exists to raise.
+A cut-off reply says which limit was hit, and it names the one that was
+**actually on the request** rather than the preference you set — the two differ
+whenever an internal bound was in play:
 
-Internal utility calls keep their own small bounds (summary 2048, forced
-final answer 1024, plan 600, critique 400, risk rating 96) even under `0`:
-those exist to stop a thinking model burning a huge budget on a task that
-needs thirty tokens, not to limit your output. When a ceiling *is* set, the
-tighter of the two wins.
+| Notice | Who set the limit | What actually helps |
+|---|---|---|
+| `⚠ response hit the max_tokens ceiling (300)` | your `/max-tokens` | raise it |
+| `⚠ …only 1,104 tokens were left in the context window, so that is what was sent instead of 8,192` | the window, clamping your ceiling | `/compact`, not `/max-tokens` |
+| `⚠ the summary request hit its own 2048-token ceiling` | this harness, bounding a utility call | nothing — it is deliberate |
+| `⚠ the response was cut off by the server's own max-tokens default (2048)` | the server | raise the server's default |
+| `⚠ the response filled the context window` | nobody (`n_predict = -1`) | cap it, or `/compact` |
+
+Internal utility calls keep their own small bounds (summary 2048, plan 600,
+critique 400, risk rating 96) even under `0`: those exist to stop a thinking
+model burning a huge budget on a task that needs thirty tokens, not to limit
+your output. When a ceiling *is* set, the tighter of the two wins — and that
+ceiling is honoured on *every* request, the one-shot plan and critique calls
+included.
+
+The forced final answer is the exception, because it *is* your answer rather
+than a utility call: set `/max-tokens 8192` and that request asks for 8192, not
+the 1024 default. `/max-tokens` only ever clamps our bounds *downward*, so
+treating it as an upper bound there would have made the advice in the notice
+impossible to follow.
+
+**A ceiling is also capped by the room left in the window.** A reply competes
+with its own prompt for the same context, so a ceiling larger than what remains
+is lowered to fit before it goes on the wire (never raised, and never invented
+where you asked for none — `0` still means the server decides). The same limit
+governs both places it can be set: `--max-tokens` at startup, where an
+oversized value is reported and clamped rather than silently accepted, and
+`/max-tokens` mid-session, which warns and lets you decide. Both quote
+`0.75 × ctx`, so the check and its advice can no longer disagree.
 
 ---
 
@@ -1228,7 +1250,7 @@ still a message.
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--max-tokens N` | `0` = server default | per-response output ceiling; `0` omits the field so the server decides; live `/max-tokens` |
+| `--max-tokens N` | `0` = server default | per-response output ceiling; `0` omits the field so the server decides; live `/max-tokens`. Above `0.75 × ctx` it is reported and clamped to fit the window |
 | `--temperature F` | server default | |
 | `--dry-multiplier F`, `--dry-base F`, `--dry-allowed-length N`, `--dry-penalty-last-n N` | server default | DRY repetition sampling |
 | `--extra-body JSON` | none | vendor fields merged into every request |

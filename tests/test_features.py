@@ -608,6 +608,187 @@ def test_ceiling_helper_is_the_single_source_of_truth():
     assert agent._ceiling(1024) == 1
 
 
+# --------------------------------------------------------------------------- #
+# who truncated the answer: the wire value decides, never the preference
+# --------------------------------------------------------------------------- #
+def test_an_internal_cap_is_never_reported_as_the_context_window():
+    """The bug this guards: max_tokens == 0 (the default) while the request
+    carried one of OUR internal caps. The notice branched on the preference,
+    saw 0, concluded 'we sent no ceiling' -- and with llama.cpp's unbounded
+    n_predict told users their context window was full, tens of thousands of
+    tokens from the limit, for a 1024-token answer we had capped ourselves.
+    Raising /max-tokens or /compact cannot fix that, so the advice was wrong
+    twice over."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+        agent.server_settings = {"n_predict": -1}   # 'no limit of mine'
+        agent.conversation.append({"role": "user", "content": "go"})
+        agent._begin_user_turn()
+
+        server.push(*answer("cut", finish="length"))
+        with recorded_console(width=150) as output:
+            agent._forced_final_turn(agent.conversation, "test")
+            text = " ".join(output().split())
+        assert server.last_request["max_tokens"] == 1024
+        assert "final-answer" in text, text
+        assert "filled the context window" not in text
+        assert "free context" not in text
+    finally:
+        server.stop()
+
+
+def test_the_forced_final_answer_respects_a_user_ceiling():
+    """/max-tokens only ever clamps a cap DOWNWARD, so a user who asked for
+    8192 was still sent 1024 on the forced-final request -- and then told to
+    'raise /max-tokens' to 8192. That reply is the turn's answer, not a
+    utility call, so the user's number wins."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=8192)
+        agent.server_settings = {"n_predict": -1}
+        agent.conversation.append({"role": "user", "content": "go"})
+        agent._begin_user_turn()
+
+        server.push(*answer("cut", finish="length"))
+        with recorded_console(width=150) as output:
+            agent._forced_final_turn(agent.conversation, "test")
+            text = " ".join(output().split())
+        assert server.last_request["max_tokens"] == 8192
+        assert "max_tokens ceiling (8192)" in text
+        assert "final-answer" not in text        # it is the answer, not a utility call
+    finally:
+        server.stop()
+
+
+def test_a_truncated_summary_speaks_up():
+    """record=False internal calls reached no notice at all, so a half-written
+    summary silently became the conversation's memory for every later turn."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+        agent.conversation[:] = [
+            {"role": "user" if i % 2 == 0 else "assistant",
+             "content": f"message {i} " * 40}
+            for i in range(8)
+        ]
+        server.push(*answer("partial summary", finish="length"))
+        with recorded_console(width=150) as output:
+            agent._handle_command("/compact")
+            text = " ".join(output().split())
+        assert server.last_request["max_tokens"] == 2048
+        assert "summary" in text and "cut off" in text
+        # and it still names the right owner of the limit
+        assert "filled the context window" not in text
+    finally:
+        server.stop()
+
+
+def test_room_clamps_a_ceiling_and_says_who_set_it():
+    """A ceiling larger than the window is lowered to the room left; the
+    notice must then say the window set that number, because 'raise it with
+    /max-tokens' would send the user after a knob that cannot help."""
+    assert A.output_room(8192, 7000) == 8192 - 7000 - A.PROMPT_SLACK
+    assert A.output_room(None, 100) is None       # window unknown
+    assert A.output_room(8192, 9000) < 0          # already overflowing
+
+    # only ever lowers, never invents
+    assert A.clamp_to_room(None, 100) is None
+    assert A.clamp_to_room(4096, None) == 4096
+    assert A.clamp_to_room(4096, 1000) == 1000
+    assert A.clamp_to_room(4096, 100_000) == 4096
+    # ...and never below the floor a model needs to say anything useful: with
+    # less room than that the clamp steps aside rather than raising the number
+    # above the user's ceiling, or sending a 40-token 'answer'
+    assert A.clamp_to_room(4096, A.MIN_OUTPUT_ROOM) == A.MIN_OUTPUT_ROOM
+    assert A.clamp_to_room(4096, 10) == 4096
+    assert A.clamp_to_room(4096, 0) == 4096       # no room: let the server decide
+    assert A.clamp_to_room(4096, -500) == 4096
+    assert A.clamp_to_room(100, 10) == 100        # never raised
+
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=8192)
+        agent.tracker = A.TokenTracker(8192, "test")
+        agent.server_settings = {"n_predict": -1}
+        # sized so the prompt (chars/4, plus the tool schemas the native
+        # protocol sends alongside it) leaves ~1.2k of room in an 8k window:
+        # positive, so the clamp applies rather than bailing out
+        agent.conversation.append({"role": "user", "content": "y" * 20_000})
+        agent._begin_user_turn()
+        server.push(*answer("partial", finish="length"))
+        with recorded_console(width=150) as output:
+            agent._native_turn(agent.conversation)
+            text = output()
+        sent = server.last_request["max_tokens"]
+        assert sent < 8192, "the ceiling should have been clamped to the room"
+        flat = " ".join(text.split())          # notices wrap at the width
+        assert f"({sent})" in flat
+        assert "/compact" in flat and f"instead of {8192:,}" in flat
+    finally:
+        server.stop()
+
+
+def test_no_ceiling_is_invented_when_the_user_asked_for_none():
+    """max_tokens == 0 means 'the server decides'. Clamping must not smuggle a
+    number back onto the wire: that would override an n_predict the operator
+    configured on purpose."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+        agent.tracker = A.TokenTracker(8192, "test")
+        agent.conversation.append({"role": "user", "content": "hi"})
+        agent._begin_user_turn()
+        server.push(*answer("ok"))
+        with recorded_console():
+            agent._native_turn(agent.conversation)
+        assert "max_tokens" not in server.last_request, server.last_request
+    finally:
+        server.stop()
+
+
+def test_max_tokens_command_warns_about_an_impossible_ceiling():
+    """/max-tokens had no context sanity check at all, so the CLI guard was
+    trivially bypassed five seconds after startup. Warn (it is a live knob)
+    with the same number the CLI uses."""
+    limit = A.max_ceiling_for_ctx(32768)
+    assert limit == int(32768 * A.CEILING_CTX_FRACTION)
+    assert A.max_ceiling_for_ctx(None) is None
+    assert A.max_ceiling_for_ctx(32768, 4000) == limit - 4000
+
+    agent = make_agent(max_tokens=0)
+    agent.tracker = A.TokenTracker(32768, "test")
+    with recorded_console(width=150) as output:
+        agent._handle_command(f"/max-tokens {limit}")
+        text = " ".join(output().split())
+    assert "largest ceiling" not in text          # exactly at the limit: no warning
+    with recorded_console(width=150) as output:
+        agent._handle_command("/max-tokens 40000")
+        text = " ".join(output().split())
+    assert agent.max_tokens == 40000              # set, not refused
+    assert f"{limit:,}" in text and "largest ceiling" in text
+
+
+def test_plan_and_critique_respect_the_user_ceiling():
+    """Both called client.stream_chat() with a bare constant, bypassing
+    _ceiling(): a 600-token plan on a 300-token allowance ignored the limit
+    the user had asked for."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=300)
+        server.push(*answer('["do a thing"]'))
+        with recorded_console():
+            agent._generate_plan("do a thing")
+        assert server.last_request["max_tokens"] == 300
+
+        server.push(*answer('{"score": 90, "issues": []}'))
+        with recorded_console():
+            agent._assess_answer("request", "answer")
+        assert server.last_request["max_tokens"] == 300
+    finally:
+        server.stop()
+
+
 def test_prefill_stats_from_llamacpp_timings():
     assert A.prefill_stats(None) is None
     assert A.prefill_stats({}) is None
