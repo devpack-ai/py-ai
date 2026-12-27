@@ -10920,7 +10920,7 @@ def main() -> None:
     # run needs a ceiling on the WHOLE session, or a loop that keeps making
     # progress by the fingerprint rule can still run for hours.
     parser.add_argument(
-        "--max-turn-requests", type=int, default=32,
+        "--max-turn-requests", type=int, default=999,
         help="Hard backstop: max model requests in one turn",
     )
 
