@@ -324,6 +324,7 @@ files grow O(N²).
 /autocompress 85           auto-compress when the context is 85% full
 /autocompress off
 /max-tokens 12000          per-response output ceiling
+/max-tokens 0              no ceiling from us: the server decides
 /read-limit 40000          chars inlined per read_file / @attachment
 ```
 
@@ -334,9 +335,45 @@ starting on an orphaned tool result, which llama.cpp's Jinja rejects), and
 Auto-compression is more conservative than manual: it keeps roughly the last
 third of the conversation.
 
-If a response is cut off you get told: `⚠ response hit the max_tokens
-ceiling (4096) and was cut off. Raise it with /max-tokens <n>` — the common
-failure with reasoning models that think at length.
+`--max-tokens` / `/max-tokens` takes `0` to mean *no ceiling from the agent*:
+the field is simply left off the request, so the server applies its own
+default (`n_predict` on llama.cpp, `max_model_len` minus the prompt on vLLM,
+…). This is the default, which is what you want against a server you have
+tuned yourself. `0` is never sent as a literal value — most servers read that
+as "generate nothing" or reject the request. Negative values are rejected, on
+the CLI and in the slash command.
+
+**The server's number is shown, not hidden.** With no ceiling of ours, `/config`
+and the Settings tab resolve the value the endpoint actually applies — read
+from the defaults it publishes at startup (llama.cpp `/props` → `n_predict`) —
+so the row reads `server default: 2048` rather than a vague `server default`.
+Three states stay distinct, because they call for different actions:
+
+| Shown | Meaning |
+|---|---|
+| `server default: 2048` | the endpoint publishes its ceiling, and this is it |
+| `server default: unbounded (fills the context window)` | `n_predict = -1`: the server sets no output limit, so a long reply is cut off by the context window itself |
+| `server default (not published by the endpoint)` | vLLM and hosted APIs expose nothing; genuinely unknown |
+
+`/settings` puts your ceiling on the server's `n_predict` row instead of as a
+disconnected second parameter, so the two are never read as unrelated numbers:
+
+```
+parameter      server default   request override (CLI)   description
+n_predict               2048                      300   server default max tokens to generate
+```
+
+A cut-off reply says which limit was hit: `⚠ response hit the max_tokens
+ceiling (300)` when it was yours, or `⚠ the response was cut off by the
+server's own max-tokens default (2048)` when it was the server's — and if
+`n_predict` is `-1`, that notice points at the context window instead, since
+no output limit exists to raise.
+
+Internal utility calls keep their own small bounds (summary 2048, forced
+final answer 1024, plan 600, critique 400, risk rating 96) even under `0`:
+those exist to stop a thinking model burning a huge budget on a task that
+needs thirty tokens, not to limit your output. When a ceiling *is* set, the
+tighter of the two wins.
 
 ---
 
@@ -1132,7 +1169,7 @@ directory) is **shared**. The `!` shell escape is disabled by default under
 | `/memory list \| load <n\|name> \| off` | manage loaded memories |
 | `/compact /compress` | summarize older turns to free context |
 | `/autocompress [1-100\|on\|off]` | auto-compression threshold |
-| `/max-tokens <n>` | per-response output token ceiling |
+| `/max-tokens <n>` | per-response output token ceiling (`0` = server default) |
 | `/read-limit <n>` | chars inlined per `read_file` / `@attachment` |
 | `/verify [on\|off\|1-100]` | self-check answers and revise poor ones |
 | `/verify-command [cmd\|off]` | run a command as objective proof |
@@ -1171,7 +1208,7 @@ still a message.
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--max-tokens N` | `4096` | per-response output ceiling; live `/max-tokens` |
+| `--max-tokens N` | `0` = server default | per-response output ceiling; `0` omits the field so the server decides; live `/max-tokens` |
 | `--temperature F` | server default | |
 | `--dry-multiplier F`, `--dry-base F`, `--dry-allowed-length N`, `--dry-penalty-last-n N` | server default | DRY repetition sampling |
 | `--extra-body JSON` | none | vendor fields merged into every request |

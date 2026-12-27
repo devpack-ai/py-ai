@@ -4233,7 +4233,8 @@ SAMPLER_SKIP_KEYS = {
 BANNER_SAMPLER_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty")
 
 SAMPLER_DESCRIPTIONS = {
-    "max_tokens": "ceiling on tokens generated per response",
+    "max_tokens": "ceiling on tokens generated per response "
+                  "(omitted from the request when 0: server default)",
     "enable_thinking": "chat-template switch for reasoning models",
     "reasoning_effort": "reasoning level or budget, when the template reads it",
     "chat_template_kwargs": "variables passed to the server's chat template",
@@ -4370,6 +4371,87 @@ def probe_sampler_settings(base_url: str, api_key: str) -> dict:
         if isinstance(value, (int, float, bool)):
             settings[key] = value
     return settings
+
+
+# Where an endpoint tells us the output ceiling IT applies when the request
+# does not carry one. llama.cpp's /props says `n_predict`; some servers use
+# an OpenAI-style name in their defaults blob instead.
+SERVER_MAX_TOKENS_KEYS = ("n_predict", "max_tokens", "max_completion_tokens")
+
+
+def server_max_tokens(settings: dict) -> Optional[int]:
+    """The per-response output ceiling the endpoint applies by itself, read
+    from its published defaults, or None if it publishes nothing.
+
+    llama.cpp's n_predict defaults to -1, meaning 'no limit of mine: generate
+    until the context is full' -- a real answer, but not a number, so callers
+    must keep negatives distinct from None.
+    """
+    for key in SERVER_MAX_TOKENS_KEYS:
+        value = (settings or {}).get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        return int(value)
+    return None
+
+
+def server_max_tokens_label(settings: dict) -> str:
+    """How to say that ceiling to a human ('-1' being 'until the context is
+    full'), or '' when the endpoint keeps it to itself."""
+    value = server_max_tokens(settings)
+    if value is None:
+        return ""
+    if value < 0:
+        return "unbounded: fills the context window"
+    return abbr_tokens(value)
+
+
+def max_tokens_display(max_tokens, server_settings) -> str:
+    """What one response may generate, for /config and the Settings tab.
+
+    With no ceiling of ours this resolves to the value the endpoint publishes,
+    so the UI never says a vague 'server default' when the number is actually
+    knowable. A module function rather than an Agent method because
+    config_entries() is also called on stub agents that only borrow it.
+    """
+    if max_tokens and max_tokens > 0:
+        return str(max_tokens)
+    value = server_max_tokens(server_settings)
+    if value is None:
+        return "server default (not published by the endpoint)"
+    if value < 0:
+        return "server default: unbounded (fills the context window)"
+    return f"server default: {value}"
+
+
+def sampler_rows(settings: dict, overrides: dict) -> list:
+    """(parameter, server default, our override, description) rows, shared by
+    /settings and the Textual Settings tab so the two can never disagree.
+
+    max_tokens is the OpenAI-style name for what llama.cpp publishes as
+    n_predict, so our ceiling is shown against that row instead of only as a
+    separate field the reader has to connect by hand. When we send no
+    ceiling, that row is simply the number the server applies.
+    """
+    settings = settings or {}
+    overrides = overrides or {}
+    ceiling = overrides.get("max_tokens")
+    rows, showed_ceiling = [], False
+    for key, value in settings.items():
+        override = overrides.get(key)
+        if override is None and ceiling is not None and key in SERVER_MAX_TOKENS_KEYS:
+            override, showed_ceiling = ceiling, True
+        rows.append((key, format_setting(value),
+                     format_setting(override) if override is not None else "",
+                     sampler_description(key.split(".")[-1])))
+    for key in overrides:
+        if key in settings:
+            continue
+        if key == "max_tokens" and showed_ceiling:
+            continue          # already shown against the server's n_predict
+        rows.append((key, "-", format_setting(overrides[key]),
+                     sampler_description(key.split(".")[-1])))
+    return rows
 
 
 def format_setting(value) -> str:
@@ -4707,16 +4789,22 @@ class BaseChatClient:
         self,
         messages: list[dict],
         tools: Optional[list[dict]],
-        max_tokens: int,
+        max_tokens: Optional[int],
         extra: dict,
         include_usage: bool,
     ) -> dict:
         payload: dict = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": max_tokens,
             "stream": True,
         }
+        # max_tokens <= 0 means "no ceiling from us": the field is left off
+        # entirely so the server applies its own default (llama.cpp
+        # n_predict, vLLM max_model_len minus the prompt, ...). Sending 0
+        # would be a very different thing -- most servers read it as "generate
+        # nothing" or reject the request outright.
+        if max_tokens and max_tokens > 0:
+            payload["max_tokens"] = max_tokens
         if include_usage:
             payload["stream_options"] = {"include_usage": True}
         if tools:
@@ -4725,7 +4813,8 @@ class BaseChatClient:
         # freeze a snapshot: `messages` is mutated by the caller afterwards
         self.last_request = json.loads(json.dumps(payload))
         log.debug("request: model=%s messages=%d max_tokens=%s tools=%d "
-                  "extra=%s", self.model, len(messages), max_tokens,
+                  "extra=%s", self.model, len(messages),
+                  max_tokens if max_tokens and max_tokens > 0 else "server",
                   len(tools or []), json.dumps(extra)[:120])
         if LOG_FULL:
             log.debug("request body: %s", json.dumps(self.last_request))
@@ -4754,7 +4843,7 @@ class HttpxChatClient(BaseChatClient):
         messages: list[dict],
         tools: Optional[list[dict]],
         printer: StreamPrinter,
-        max_tokens: int,
+        max_tokens: Optional[int],  # None/0 = server default
         extra: Optional[dict] = None,
         include_usage: bool = True,
         interrupt_check: Optional[Callable[[], bool]] = None,
@@ -4838,20 +4927,26 @@ class SdkChatClient(BaseChatClient):
         messages: list[dict],
         tools: Optional[list[dict]],
         printer: StreamPrinter,
-        max_tokens: int,
+        max_tokens: Optional[int],  # None/0 = server default
         extra: Optional[dict] = None,
         include_usage: bool = True,
         interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> TurnResult:
         extra = {k: v for k, v in (extra or {}).items() if v is not None}
         self._build_payload(messages, tools, max_tokens, extra, include_usage)
+        # NOT_GIVEN, not None: the SDK serializes an explicit None as
+        # "max_tokens": null, which strict servers reject. Unset means the
+        # server default, matching the httpx transport omitting the field.
+        sdk_max_tokens = (
+            max_tokens if max_tokens and max_tokens > 0 else openai.NOT_GIVEN
+        )
 
         asm = StreamAssembler(printer)
         try:
             stream = self.oai.chat.completions.create(
                 model=self.model,
                 messages=messages,
-                max_tokens=max_tokens,
+                max_tokens=sdk_max_tokens,
                 stream=True,
                 stream_options=(
                     {"include_usage": True} if include_usage else openai.NOT_GIVEN
@@ -4948,7 +5043,7 @@ class Agent:
         yolo: bool = False,
         autosave: bool = True,
         protocol: str = "auto",  # "auto" | "native" | "text"
-        max_tokens: int = 4096,
+        max_tokens: int = 0,  # 0 = no ceiling from us, use the server default
         retries: int = 3,
         max_nudges: int = 2,
         max_turn_requests: int = 32,
@@ -5579,21 +5674,29 @@ class Agent:
 
     def _max_tokens_command(self, arg: str) -> None:
         arg = arg.strip()
+        label = max_tokens_display(self.max_tokens,
+                                   getattr(self, "server_settings", None))
         if not arg:
-            notice(f"max_tokens: {self.max_tokens} (per-response output "
-                   "ceiling; /max-tokens <n> to change)")
+            notice(f"max_tokens: {label} (per-response output "
+                   "ceiling; /max-tokens <n> to change, 0 for the "
+                   "server's own default)")
             return
         try:
             value = int(arg)
         except ValueError:
-            notice(f"usage: /max-tokens <n> -- current: {self.max_tokens}")
+            notice(f"usage: /max-tokens <n> -- current: {label}")
             return
-        if value < 1:
-            notice("max_tokens must be at least 1")
+        if value < 0:
+            notice("max_tokens must be 0 (server default) or a positive "
+                   "token count")
             return
         self.max_tokens = value
         log.info("max_tokens set to %d", value)
-        notice(f"max_tokens: {value} (per-response output ceiling)")
+        if value == 0:
+            notice("max_tokens: server default (the field is left off the "
+                   "request; llama.cpp n_predict, vLLM max_model_len, ...)")
+        else:
+            notice(f"max_tokens: {value} (per-response output ceiling)")
 
     def _autocompress_command(self, arg: str) -> None:
         arg = arg.strip()
@@ -6284,7 +6387,8 @@ class Agent:
         ("/memory list | load <n|name> | off", "manage loaded memories"),
         ("/compact /compress", "summarize older turns to free context"),
         ("/autocompress [1-100|on|off]", "auto-compression threshold"),
-        ("/max-tokens /maxtokens <n>", "per-response output token ceiling"),
+        ("/max-tokens /maxtokens <n>",
+         "per-response output token ceiling (0 = server default)"),
         ("/read-limit /readlimit <n>", "chars inlined per read_file / @attachment"),
         ("/verify [on|off|1-100]", "self-check answers and revise poor ones"),
         ("/verify-command [cmd|off]", "run a command as objective proof"),
@@ -7601,7 +7705,9 @@ class Agent:
                     {"role": "user", "content": FORCED_FINAL_PROMPT}
                 ],
                 native_tools=False,
-                max_tokens_cap=min(self.max_tokens, 1024),
+                # bounded like the summary call; _ceiling() still clamps it
+                # to a user-set /max-tokens when there is one
+                max_tokens_cap=1024,
             )
         except UserInterrupted:
             notice("final answer cancelled")
@@ -8063,6 +8169,39 @@ class Agent:
                 )
             )
 
+    def _published_ceiling(self) -> Optional[int]:
+        """The output ceiling the endpoint applies to itself, from its
+        published defaults (llama.cpp n_predict). None when unpublished --
+        which is why 'unknown' and 'unbounded (-1)' stay distinct."""
+        return server_max_tokens(getattr(self, "server_settings", None))
+
+    def _warn_server_truncation(self) -> None:
+        """finish_reason == 'length' while we sent no ceiling: the server ran
+        out of budget, so the advice must not name a number we never set."""
+        value = self._published_ceiling()
+        if value is not None and value < 0:
+            # n_predict == -1: the server imposes none, so 'length' here can
+            # only mean the context window itself was exhausted.
+            log.warning("response truncated at the context limit "
+                        "(server n_predict is unbounded)")
+            notice(
+                "\u26a0 the response filled the context window -- the "
+                "server sets no output limit of its own. Cap the output "
+                "with /max-tokens <n>, or free context (/compact) to leave "
+                "room for the answer."
+            )
+            return
+        label = server_max_tokens_label(self.server_settings)
+        log.warning("response truncated by the server's own max-tokens "
+                    "default (%s)", label or "unknown")
+        notice(
+            "\u26a0 the response was cut off by the server's own max-tokens "
+            + (f"default ({label})" if label else "default")
+            + ". Set a ceiling with /max-tokens <n>, or raise the server's "
+            "default, if you need the rest (reasoning models think at "
+            "length)."
+        )
+
     def config_entries(self) -> list:
         """The effective agent flags, as (label, value, description) rows.
         Read from live state, so mid-session changes (/approval, /system,
@@ -8103,9 +8242,11 @@ class Agent:
              "reasoning switch/level (--thinking, --thinking-key)"),
             ("read limit", f"{READ_LIMIT_CHARS:,} chars / {READ_LIMIT_LINES} lines",
              "per read_file call and per @attachment (/read-limit)"),
-            ("max_tokens", str(self.max_tokens),
-             "max output tokens/response (/max-tokens to change; raise "
-             "for thinking models)"),
+            ("max_tokens",
+             max_tokens_display(self.max_tokens,
+                                getattr(self, "server_settings", None)),
+             "max output tokens/response (/max-tokens <n>; 0 = the server's "
+             "own default; raise for thinking models)"),
             ("temperature",
              "server default" if self.temperature is None
              else str(self.temperature), "sampling temperature override"),
@@ -8228,7 +8369,12 @@ class Agent:
     def request_overrides(self) -> dict:
         """Every sampling-relevant field this agent puts on the wire, so
         the override column is complete rather than temperature-only."""
-        overrides: dict = {"max_tokens": self.max_tokens}
+        overrides: dict = {}
+        # Only a real ceiling is an override: with max_tokens == 0 the field
+        # is absent from the request, so claiming an override would be a lie
+        # on the very screen whose job is wire truth.
+        if self.max_tokens and self.max_tokens > 0:
+            overrides["max_tokens"] = self.max_tokens
         if self.temperature is not None:
             overrides["temperature"] = self.temperature
         overrides.update(self.user_dry_params)
@@ -8262,8 +8408,13 @@ class Agent:
             table.add_column("parameter", style="grey50")
             table.add_column("sent", style="bold cyan", justify="right")
             table.add_column("meaning", style="grey42")
-            for key in sorted(overrides):
-                table.add_row(key, str(overrides[key]),
+            shown = dict(overrides)
+            if "max_tokens" not in shown:
+                # Nothing on the wire and nothing published: say which of the
+                # two it is, rather than leaving the row out and silent.
+                shown["max_tokens"] = "not sent (server default)"
+            for key in sorted(shown):
+                table.add_row(key, str(shown[key]),
                               sampler_description(key.split(".")[-1]))
             console.print(table)
             notice("everything else is left to the server's own defaults")
@@ -8284,17 +8435,13 @@ class Agent:
         if overrides:
             table.add_column("request override (CLI)", style="bold cyan", justify="right")
         table.add_column("description", style="grey62")
-        for key, value in self.server_settings.items():
-            row = [key, format_setting(value)]
+        for key, server_value, override_value, description in sampler_rows(
+                self.server_settings, overrides):
+            row = [key, server_value]
             if overrides:
-                row.append(format_setting(overrides[key]) if key in overrides else "")
-            row.append(sampler_description(key.split(".")[-1]))
+                row.append(override_value)
+            row.append(description)
             table.add_row(*row)
-        for key in overrides:  # overrides the server didn't report
-            if key not in self.server_settings:
-                row = [key, "[grey50]-[/]", format_setting(overrides[key])]
-                row.append(sampler_description(key.split(".")[-1]))
-                table.add_row(*row)
         console.print(table)
         self.expanded = "settings"
 
@@ -8332,6 +8479,22 @@ class Agent:
         self.expanded = "res" if answer else None
 
     # --- streaming with recovery (retries, DRY, backoff) --------------------- #
+    def _ceiling(self, cap: Optional[int] = None) -> Optional[int]:
+        """The max_tokens to put on one request, or None for 'omit it and
+        let the server decide'.
+
+        self.max_tokens == 0 means no ceiling from us, so a per-call `cap`
+        (summary 2048, forced-final 1024, critique 400, ...) still applies
+        on its own -- those small bounds are about cost, not about the
+        user's output budget, and must not be swallowed by 0. With a real
+        ceiling set, the tighter of the two wins, as before.
+        """
+        if cap is not None and cap > 0:
+            if self.max_tokens and self.max_tokens > 0:
+                return min(cap, self.max_tokens)
+            return cap
+        return self.max_tokens if self.max_tokens and self.max_tokens > 0 else None
+
     def _stream_with_recovery(
         self, messages: list[dict], native_tools: bool,
         max_tokens_cap: Optional[int] = None,
@@ -8367,7 +8530,7 @@ class Agent:
                         messages,
                         self._openai_tools() if native_tools else None,
                         printer,
-                        min(max_tokens_cap or self.max_tokens, self.max_tokens),
+                        self._ceiling(max_tokens_cap),
                         extra=extra,
                         include_usage=include_usage,
                         interrupt_check=esc_pressed,
@@ -8411,14 +8574,20 @@ class Agent:
                     # so they must not overwrite the ctx-occupancy stats line
                     self.tracker.record(messages, result)
                     if result.finish_reason == "length":
-                        log.warning("response truncated at max_tokens=%d",
-                                    self.max_tokens)
-                        notice(
-                            f"\u26a0 response hit the max_tokens ceiling "
-                            f"({self.max_tokens}) and was cut off. Raise it "
-                            f"with /max-tokens <n> (useful for reasoning "
-                            f"models that think at length)."
-                        )
+                        # 'length' with no ceiling of ours means the server
+                        # ran out of its own default budget, not ours
+                        if self.max_tokens and self.max_tokens > 0:
+                            log.warning(
+                                "response truncated at max_tokens=%d",
+                                self.max_tokens)
+                            notice(
+                                f"\u26a0 response hit the max_tokens ceiling "
+                                f"({self.max_tokens}) and was cut off. Raise "
+                                f"it with /max-tokens <n> (useful for "
+                                f"reasoning models that think at length)."
+                            )
+                        else:
+                            self._warn_server_truncation()
                 return result
             except UserInterrupted:
                 printer.abort()
@@ -9254,6 +9423,18 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                 return True
             return False
 
+        def on_resize(self, event) -> None:
+            """Pin the Send button to the bottom edge of the prompt, keeping
+            its fixed size, as the box grows with newlines. The horizontal
+            layout top-aligns children, so this applies a post-layout offset
+            once the new height is known (the button's height is constant)."""
+            try:
+                button = self.app.query_one("#prompt-send")
+            except Exception:
+                return  # button not mounted yet (or already unmounted)
+            dy = max(0, self.region.height - button.region.height)
+            button.offset = (0, dy)
+
         def _submit(self) -> None:
             self.post_message(self.Submitted(self.text))
 
@@ -9301,6 +9482,11 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                         height: auto; min-height: 3; max-height: 14;
                         border: round $border-blurred; padding: 0 1; }
         #prompt-multi:focus { border: round $primary; }
+        /* Fixed-size button; MultiPromptInput.on_resize pins it to the
+           text area's bottom edge via a post-layout offset (this Textual
+           version has no vertical child alignment in a Horizontal, and a
+           1fr spacer can't collapse to 0). */
+        #prompt-send { width: auto; margin-left: 1; }
         /* single-line prompt (#prompt) and its toggle are disabled
            (multi-line only); kept commented so they can be restored:
         #prompt { width: 1fr;
@@ -9425,6 +9611,11 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                         id="prompt-multi")
                 # multi_box.display = False  # single-line is the default
                 yield multi_box
+                # Send button: same path as Enter (approval routing, history).
+                # Stretches to the full row height (CSS) with its label
+                # bottom-aligned, so it stays level with the text area's
+                # bottom edge as the prompt grows with newlines.
+                #yield Button("Send", variant="primary", id="prompt-send")
                 # mode_label = Static("multi-line", id="prompt-mode-label")
                 # mode_label.tooltip = (
                 #     "multi-line prompt: real newlines, "
@@ -9537,24 +9728,20 @@ def build_textual_app(agent: "Agent", initial_commands=None):
                 table.add_columns("parameter", "server default",
                                   "override (CLI)", "description")
             table.clear()
+            # the agent's full request overrides, so the max_tokens ceiling
+            # lands on the server's n_predict row instead of going missing
             overrides: dict = {}
-            if agent.temperature is not None:
-                overrides["temperature"] = agent.temperature
-            overrides.update(agent.user_dry_params)
+            try:
+                overrides.update(agent.request_overrides())
+            except Exception:
+                if agent.temperature is not None:
+                    overrides["temperature"] = agent.temperature
+                overrides.update(agent.user_dry_params)
             if not agent.server_settings:
                 table.add_row("(endpoint exposes no sampler settings)", "", "")
                 return
-            for key, value in agent.server_settings.items():
-                table.add_row(
-                    key,
-                    format_setting(value),
-                    format_setting(overrides[key]) if key in overrides else "",
-                    sampler_description(key.split(".")[-1]),
-                )
-            for key in overrides:
-                if key not in agent.server_settings:
-                    table.add_row(key, "-", format_setting(overrides[key]),
-                                  sampler_description(key.split(".")[-1]))
+            for row in sampler_rows(agent.server_settings, overrides):
+                table.add_row(*row)
 
         def _populate_tools(self) -> None:
             try:
@@ -9893,6 +10080,13 @@ def build_textual_app(agent: "Agent", initial_commands=None):
 
         def on_button_pressed(self, event) -> None:
             button_id = event.button.id or ""
+            if button_id == "prompt-send":
+                # Same submit path as Enter: approval routing, history, chat
+                prompt = self.query_one(MultiPromptInput)
+                text = prompt.text.strip()
+                prompt.text = ""
+                self._submit_prompt(prompt, text)
+                return
             if "session" in button_id:
                 self._session_button(button_id)
                 return
@@ -10390,7 +10584,13 @@ def main() -> None:
         "calling API, 'text' embeds tools in the prompt and parses "
         "<tool_call> blocks, 'auto' tries native then falls back (default).",
     )
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--max-tokens", type=int, default=0, metavar="N",
+        help="Ceiling on tokens generated per response. 0 (the default) "
+        "leaves the field off the request, so the server's own default "
+        "applies (llama.cpp n_predict, vLLM max_model_len, ...). Tune "
+        "live with /max-tokens.",
+    )
     parser.add_argument(
         "--read-limit-chars", type=int, default=READ_LIMIT_CHARS,
         metavar="N",
@@ -10808,6 +11008,11 @@ def main() -> None:
     # All args
     args = parser.parse_args()
 
+    # max_tokens: 0 is meaningful (omit the field, server default); negative
+    # is nonsense and would silently mean the same as 0 on the wire.
+    if args.max_tokens < 0:
+        parser.error("--max-tokens must be 0 (server default) or positive")
+
     # mkdir
     Path(LOGS_DIR).mkdir(parents=True, exist_ok=True)
     Path(SKILL_SEARCH_DIRS[0]).mkdir(parents=True, exist_ok=True)
@@ -10855,8 +11060,9 @@ def main() -> None:
     # server settings
     server_settings = probe_sampler_settings(args.base_url, api_key)
 
-    # max-tokens vs context size check
-    if(ctx_size <= args.max_tokens):
+    # max-tokens vs context size check (skipped when 0: no ceiling of ours,
+    # the server cannot be asked to exceed a limit we never set)
+    if ctx_size and args.max_tokens and ctx_size <= args.max_tokens:
         console.print(Text(f"The max-tokens value ({args.max_tokens}), exceed the context ({ctx_size})", style="red"))
         console.print(Text(f"Please enter a lower value than {ctx_size*0.75} ", style="red"))
 

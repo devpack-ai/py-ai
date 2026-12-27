@@ -401,8 +401,16 @@ def test_max_tokens_command_and_truncation_hint():
             assert agent.max_tokens == 8192
             agent._handle_command("/maxtokens 16000")     # alias
             assert agent.max_tokens == 16000
-            agent._handle_command("/max-tokens 0")        # rejected
+            # 0 is a value, not a typo: it means "ask the server"
+            agent._handle_command("/max-tokens 0")
+            assert agent.max_tokens == 0
+            agent._handle_command("/max-tokens 16000")
             assert agent.max_tokens == 16000
+            agent._handle_command("/max-tokens -1")       # still rejected
+            assert agent.max_tokens == 16000
+        with recorded_console() as output:
+            agent._handle_command("/max-tokens nonsense")
+            assert "16000" in output()                    # usage shows current
 
         server.push(*answer("ok"))
         agent.conversation.append({"role": "user", "content": "hi"})
@@ -426,6 +434,178 @@ def test_max_tokens_command_and_truncation_hint():
             assert "max_tokens ceiling" not in output()
     finally:
         server.stop()
+
+
+def test_zero_max_tokens_leaves_the_ceiling_to_the_server():
+    """max_tokens == 0 is a value, not a typo: the field must be ABSENT from
+    the request (sending a literal 0 means 'generate nothing' to most
+    servers), and every surface must say so instead of printing 0."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+        assert agent.max_tokens == 0
+
+        server.push(*answer("ok"))
+        agent.conversation.append({"role": "user", "content": "hi"})
+        agent._begin_user_turn()
+        agent._native_turn(agent.conversation)
+        assert "max_tokens" not in server.last_request, server.last_request
+        assert server.last_request["stream"] is True   # rest of the body intact
+
+        # /config and /settings must not claim a ceiling we never sent
+        values = dict((label, value)
+                      for label, value, _d in agent.config_entries())
+        assert values["max_tokens"] == \
+            "server default (not published by the endpoint)"
+        assert "max_tokens" not in agent.request_overrides()
+        agent.server_settings = {}
+        with recorded_console(width=130) as output:
+            agent._handle_command("/settings")
+            assert "not sent (server default)" in output()
+
+        # once the endpoint publishes a ceiling, THAT number is what the UI
+        # shows -- not a vague "server default"
+        agent.server_settings = {"temperature": 0.6, "n_predict": 2048}
+        values = dict((label, value)
+                      for label, value, _d in agent.config_entries())
+        assert values["max_tokens"] == "server default: 2048"
+        with recorded_console() as output:
+            agent._handle_command("/max-tokens")
+            assert "2048" in output()
+        with recorded_console(width=130) as output:
+            agent._handle_command("/settings")
+            text = output()
+        assert "n_predict" in text and "2048" in text
+        # llama.cpp's unbounded default stays distinct from "unknown"
+        agent.server_settings = {"n_predict": -1}
+        assert "unbounded" in dict(
+            (label, value)
+            for label, value, _d in agent.config_entries())["max_tokens"]
+        agent.server_settings = {"temperature": 0.6, "n_predict": 2048}
+
+        # a cut-off reply is now the server's doing, so the advice differs
+        server.push(*answer("partial", finish="length"))
+        with recorded_console(width=140) as output:
+            agent._native_turn(agent.conversation)
+            text = output()
+        assert "server's own max-tokens default" in text
+        assert "max_tokens ceiling" not in text
+
+        # ...and setting a real ceiling restores both the field and the notice
+        with recorded_console():
+            agent._handle_command("/max-tokens 300")
+        assert agent.max_tokens == 300
+        server.push(*answer("partial", finish="length"))
+        with recorded_console(width=140) as output:
+            agent._native_turn(agent.conversation)
+            text = output()
+        assert server.last_request["max_tokens"] == 300
+        assert "max_tokens ceiling (300)" in text
+    finally:
+        server.stop()
+
+
+def test_zero_max_tokens_still_bounds_the_internal_calls():
+    """The small caps on utility calls are about cost, not the user's output
+    budget: under 0 they must survive rather than be min()'ed away to 0."""
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+
+        # /compact: a summary stays bounded at 2048
+        agent.conversation[:] = [
+            {"role": "user" if i % 2 == 0 else "assistant",
+             "content": f"message {i} " * 40}
+            for i in range(8)
+        ]
+        server.push(*answer("Dense summary of the earlier work."))
+        with recorded_console():
+            agent._handle_command("/compact")
+        assert server.last_request["max_tokens"] == 2048
+
+        # the forced-final answer of a capped turn stays bounded at 1024
+        agent.conversation.append({"role": "user", "content": "go on"})
+        server.push(*answer("A final answer."))
+        with recorded_console():
+            assert agent._forced_final_turn(agent.conversation, "test") is True
+        assert server.last_request["max_tokens"] == 1024
+    finally:
+        server.stop()
+
+
+def test_the_servers_own_ceiling_is_reflected_in_the_ui():
+    """With no ceiling of ours, the UI must show the number the endpoint
+    actually applies (llama.cpp n_predict) rather than a vague 'server
+    default' -- and our ceiling must land on that row when set."""
+    assert A.server_max_tokens({"n_predict": 512}) == 512
+    assert A.server_max_tokens({"n_predict": -1}) == -1
+    assert A.server_max_tokens({"top_k": 40}) is None      # not published
+    assert A.server_max_tokens({}) is None and A.server_max_tokens(None) is None
+    # 'unknown' and 'unbounded' must not collapse into each other
+    assert A.server_max_tokens_label({"n_predict": -1}) == \
+        "unbounded: fills the context window"
+    assert A.server_max_tokens_label({}) == ""
+
+    assert A.max_tokens_display(300, {"n_predict": 2048}) == "300"
+    assert A.max_tokens_display(0, {"n_predict": 2048}) == "server default: 2048"
+    assert "not published" in A.max_tokens_display(0, {})
+    assert "unbounded" in A.max_tokens_display(0, {"n_predict": -1})
+
+    # our ceiling is shown against the server's n_predict row, not as a
+    # disconnected second parameter
+    rows = dict((r[0], (r[1], r[2])) for r in A.sampler_rows(
+        {"temperature": 0.6, "n_predict": 2048}, {"max_tokens": 300}))
+    assert rows["n_predict"] == ("2048", "300")
+    assert "max_tokens" not in rows          # not duplicated as its own row
+    # ...and with no ceiling of ours the row is just the server's number
+    rows = dict((r[0], (r[1], r[2])) for r in A.sampler_rows(
+        {"n_predict": 2048}, {"temperature": 0.9}))
+    assert rows["n_predict"] == ("2048", "")
+
+    # an endpoint that publishes no ceiling still shows ours as an extra row
+    rows = dict((r[0], (r[1], r[2])) for r in A.sampler_rows(
+        {"temperature": 0.6}, {"max_tokens": 300}))
+    assert rows["max_tokens"] == ("-", "300")
+
+    # the cut-off notice names the server's value when it knows it
+    server = FakeServer()
+    try:
+        agent = make_agent(server, max_tokens=0)
+        agent.server_settings = {"n_predict": 256}
+        agent.conversation.append({"role": "user", "content": "hi"})
+        agent._begin_user_turn()
+        server.push(*answer("partial", finish="length"))
+        with recorded_console(width=140) as output:
+            agent._native_turn(agent.conversation)
+            assert "256" in output()
+        # unbounded server -> the context window is the real limit
+        agent.server_settings = {"n_predict": -1}
+        server.push(*answer("partial", finish="length"))
+        with recorded_console(width=140) as output:
+            agent._native_turn(agent.conversation)
+            text = output()
+        assert "context window" in text and "max_tokens ceiling" not in text
+    finally:
+        server.stop()
+
+
+def test_ceiling_helper_is_the_single_source_of_truth():
+    """_ceiling() decides what goes on the wire; the min() it replaced
+    collapsed every request to 0 when the user asked for no ceiling."""
+    agent = make_agent(max_tokens=0)
+    assert agent._ceiling() is None            # omit the field
+    assert agent._ceiling(2048) == 2048        # internal cap survives
+    assert agent._ceiling(0) is None           # a zero cap is no cap
+    assert agent._ceiling(None) is None
+
+    agent = make_agent(max_tokens=4096)
+    assert agent._ceiling() == 4096
+    assert agent._ceiling(1024) == 1024        # tighter cap wins
+    assert agent._ceiling(99999) == 4096       # ...never above the user's
+    assert agent._ceiling(0) == 4096
+
+    agent = make_agent(max_tokens=1)           # a tiny ceiling is respected
+    assert agent._ceiling(1024) == 1
 
 
 def test_prefill_stats_from_llamacpp_timings():

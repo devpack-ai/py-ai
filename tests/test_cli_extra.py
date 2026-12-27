@@ -43,6 +43,92 @@ def test_api_key_is_sent_as_a_bearer_token():
         server.stop()
 
 
+def test_default_and_zero_max_tokens_omit_the_field():
+    """--max-tokens 0 (the default) must leave the field off the request, so
+    the server's own n_predict / max_model_len applies."""
+    server = FakeServer()
+    try:
+        server.push(*answer("ok"))
+        completed = run_cli(server, "--max-tokens", "0", "--ctx-size", "8192")
+        assert completed.returncode == 0, completed.stderr[-400:]
+        assert "max_tokens" not in server.last_request, server.last_request
+
+        # and with no flag at all: 0 is the default, not 4096
+        server.push(*answer("ok"))
+        completed = run_cli(server, "--ctx-size", "8192")
+        assert completed.returncode == 0, completed.stderr[-400:]
+        assert "max_tokens" not in server.last_request, server.last_request
+    finally:
+        server.stop()
+
+
+def test_sdk_transport_omits_max_tokens_when_zero():
+    """--transport sdk must drop the ceiling the same way the httpx transport
+    does. NOT_GIVEN, not None: the SDK serializes an explicit None as
+    "max_tokens": null, which strict servers reject."""
+    import openai
+
+    captured = {}
+
+    class FakeStream:
+        def __iter__(self):
+            yield from ()
+
+        def close(self):
+            pass
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return FakeStream()
+
+    client = A.SdkChatClient("http://127.0.0.1:1/v1", "k", "model-x", 10.0)
+    client.oai = type("O", (), {"chat": type("C", (), {
+        "completions": FakeCompletions()})()})()
+
+    class Silent(A.StreamPrinter):
+        def _refresh(self):
+            pass
+
+        def finish(self):
+            pass
+
+        def abort(self):
+            pass
+
+    def run(value):
+        captured.clear()
+        try:
+            client.stream_chat([{"role": "user", "content": "hi"}], None,
+                               Silent("model-x"), value)
+        except A.StreamError:
+            pass  # the empty fake stream is expected to end without data
+
+    run(0)
+    assert captured["max_tokens"] is openai.NOT_GIVEN
+    assert "max_tokens" not in client.last_request
+
+    run(None)
+    assert captured["max_tokens"] is openai.NOT_GIVEN
+
+    run(512)
+    assert captured["max_tokens"] == 512
+    assert client.last_request["max_tokens"] == 512
+
+
+def test_negative_max_tokens_is_rejected():
+    """0 means 'server default', so a negative value can only be a typo --
+    it must fail loudly, not silently mean the same as 0."""
+    server = FakeServer()
+    try:
+        completed = run_cli(server, "--max-tokens", "-1")
+        assert completed.returncode != 0
+        assert "--max-tokens" in completed.stderr
+        assert server.count == 0, "must not have reached the server"
+    finally:
+        server.stop()
+
+
 def test_system_file_flag_sets_the_prompt():
     server = FakeServer()
     try:
