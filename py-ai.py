@@ -5303,7 +5303,7 @@ class Agent:
         max_tokens: int = 0,  # 0 = no ceiling from us, use the server default
         retries: int = 3,
         max_nudges: int = 2,
-        max_turn_requests: int = 32,
+        max_turn_requests: int = 999,
         reasoning_mode: str = "collapsed",  # full | collapsed | hidden
         temperature: Optional[float] = None,
         dry_params: Optional[dict] = None,
